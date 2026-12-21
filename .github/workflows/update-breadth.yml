@@ -3,11 +3,11 @@ name: Update Taiwan Market Breadth
 
 on:
   schedule:
-    # 2026-12-21 Gemini CLI: Primary at 15:30 Taipei (07:30 UTC), backup retry at 17:00 Taipei (09:00 UTC)
-    - cron: '30 7 * * 1-5'
-    - cron: '0 9 * * 1-5'
-    # 2026-12-22 Gemini CLI: Morning backup at 07:30 Taipei Tue-Sat (23:30 UTC Mon-Fri) for delayed Yahoo Finance daily sync
-    - cron: '30 23 * * 1-5'
+    # 2026-12-22 Gemini CLI: Off-peak (:37) post-market & overnight retry slots (Taipei 15:37, 19:37, 23:37, next-day 05:37)
+    - cron: '37 7 * * 1-5'
+    - cron: '37 11 * * 1-5'
+    - cron: '37 15 * * 1-5'
+    - cron: '37 21 * * 1-5'
   workflow_dispatch:
 
 permissions:
