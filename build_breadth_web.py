@@ -381,6 +381,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="ctrl-group">
           <label for="range-select">顯示區間:</label>
           <select id="range-select">
+            <option value="25">近 1 個月 (25日)</option>
             <option value="60">近 3 個月</option>
             <option value="120" selected>近 6 個月</option>
             <option value="250">近 1 年</option>
@@ -820,7 +821,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           domain: [0, 1],
           anchor: "y4",
           gridcolor: "#1e293b",
-          tickformat: "%Y-%m",
+          tickformat: days <= 30 ? "%m-%d" : "%Y-%m",  // 2026-12-21 Gemini CLI: Show month-day ticks for 1-month (25D) DD inspection
           hoverformat: "%Y-%m-%d",  // 2026-12-21 Gemini CLI: Show exact YYYY-MM-DD date on hover
           showspikes: true,
           spikemode: "across",
