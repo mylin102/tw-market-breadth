@@ -307,8 +307,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       gap: 8px;
     }
     .panel-hint { font-size: 13px; color: var(--muted); font-weight: 400; }
-    #main-chart { width: 100%; height: 860px; }
-    #weekly-chart { width: 100%; height: 860px; }
+    #main-chart { width: 100%; height: 960px; }
+    #weekly-chart { width: 100%; height: 960px; }
     /* 2026-12-21 Gemini CLI: Readable indicator & parameter guide cards */
     .guide-section {
       margin-top: 20px;
@@ -481,8 +481,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <h3>6. FTD（確認反彈）、FTD 失敗與 DD（出貨日）</h3>
           <p>
             <b style="color:#22c55e;">▲ FTD</b>：回檔後反彈第 4～15 天，漲幅 &ge; +1.25% 且量增。<br/>
-            <b style="color:#f97316;">✕ FTD 失敗</b>：FTD 觸發後 25 交易日內（尚未續漲 +5% 前）收盤跌破該 FTD 當日低點，代表反彈失敗須停損。<br/>
-            <b style="color:#ef4444;">▼ DD（出貨日）</b>：跌幅 &le; -0.2% 且量增；近 25 日活躍 DD 0～2 天健康、3～4 天警戒、5 天以上高風險。
+            <b style="color:#f97316;">✕ FTD 失敗</b>：FTD 觸發後 25 交易日內（尚未續漲 +5% 前）收盤跌破該 FTD 當日低點。<br/>
+            <b style="color:#ef4444;">▼ 普通 DD</b>（累積 1～4 天）與 <b style="color:#e879f9;">◆ 危險 DD（5DD+）</b>：跌幅 &le; -0.2% 且量增；最下方第 5 層副圖同步追蹤每日「25日活躍 DD 天數」（黃線 3 天警戒、紅線 5 天空頭危險區）。
           </p>
         </div>
         <div class="guide-item">
@@ -726,9 +726,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         sigSubEl.textContent = latestSig.note;
       }
 
-      // 50% line on MMTH (y3) and 1.0 line on ADRN (y4)
+      // 50% line on MMTH (y3), 1.0 line on ADRN (y4), and 3/5-day lines on Active DD (y5)
       shapes.push({ type: "line", xref: "x domain", yref: "y3", x0: 0, x1: 1, y0: 50, y1: 50, line: { color: "#ef4444", width: 1.5, dash: "dash" } });
       shapes.push({ type: "line", xref: "x domain", yref: "y4", x0: 0, x1: 1, y0: 1, y1: 1, line: { color: "#94a3b8", width: 1.2, dash: "dash" } });
+      shapes.push({ type: "line", xref: "x domain", yref: "y5", x0: 0, x1: 1, y0: 3, y1: 3, line: { color: "#f59e0b", width: 1.1, dash: "dot" } });
+      shapes.push({ type: "line", xref: "x domain", yref: "y5", x0: 0, x1: 1, y0: 5, y1: 5, line: { color: "#ef4444", width: 1.5, dash: "dash" } });
 
       const traces = [];
       if (DATA.index) {
@@ -738,24 +740,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           { x: dates, y: idxMa20, name: "20MA", type: "scatter", mode: "lines", line: { color: "#38bdf8", width: 1.5 }, hovertemplate: `20MA: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" }
         );
 
-        // 2026-12-21 Gemini CLI: Overlay FTD (green up), FTD Fail (orange X), & DD (red down) markers on Panel 1
+        // 2026-12-21 Gemini CLI: Overlay FTD (green ▲), FTD Fail (orange ✕), normal DD (red ▼), & danger DD >=5 (purple ◆)
         if (DATA.ftd_dd) {
           const isDD = sliceTail(DATA.ftd_dd.is_dd, days);
           const isFTD = sliceTail(DATA.ftd_dd.is_ftd, days);
           const isFTDFail = sliceTail(DATA.ftd_dd.is_ftd_fail || [], days);
           const ftdFailRef = sliceTail(DATA.ftd_dd.ftd_fail_ref || [], days);
+          const activeDDSeries = sliceTail(DATA.ftd_dd.active_dd || [], days);
           const pctChg = sliceTail(DATA.ftd_dd.pct_chg, days);
           const rDays = sliceTail(DATA.ftd_dd.rally_day, days);
 
           const ddX = [], ddY = [], ddTxt = [];
+          const ddDangerX = [], ddDangerY = [], ddDangerLabel = [], ddDangerHover = [];
           const ftdX = [], ftdY = [], ftdTxt = [];
           const failX = [], failY = [], failTxt = [];
           for (let i = 0; i < dates.length; i++) {
             if (idxClose[i] === null) continue;
             if (isDD[i]) {
-              ddX.push(dates[i]);
-              ddY.push(idxClose[i] * 1.012);
-              ddTxt.push(`▼ DD 出貨日 (${pctChg[i] !== null ? pctChg[i].toFixed(2) : ""}% 量增)`);
+              const cnt = activeDDSeries[i] !== null ? Math.round(activeDDSeries[i]) : 0;
+              if (cnt >= 5) {
+                ddDangerX.push(dates[i]);
+                ddDangerY.push(idxClose[i] * 1.018);
+                ddDangerLabel.push(`${cnt}DD`);
+                ddDangerHover.push(`◆ 危險出貨日 (${cnt}DD | ${pctChg[i] !== null ? pctChg[i].toFixed(2) : ""}% 量增)`);
+              } else {
+                ddX.push(dates[i]);
+                ddY.push(idxClose[i] * 1.012);
+                ddTxt.push(`▼ DD 出貨日 (累積${cnt}天 | ${pctChg[i] !== null ? pctChg[i].toFixed(2) : ""}% 量增)`);
+              }
             }
             if (isFTD[i]) {
               ftdX.push(dates[i]);
@@ -789,6 +801,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               x: ddX, y: ddY, name: "DD 出貨日", type: "scatter", mode: "markers",
               marker: { symbol: "triangle-down", size: 9, color: "#ef4444", line: { color: "#0f172a", width: 1 } },
               text: ddTxt, hovertemplate: "%{text}<extra></extra>",
+              xaxis: "x", yaxis: "y"
+            });
+          }
+          if (ddDangerX.length > 0) {
+            traces.push({
+              x: ddDangerX, y: ddDangerY, name: "危險 DD (5+)", type: "scatter", mode: "markers+text",
+              marker: { symbol: "diamond", size: 12, color: "#e879f9", line: { color: "#ffffff", width: 1.2 } },
+              text: ddDangerLabel, textposition: "top center",
+              textfont: { color: "#f0abfc", size: 11 },
+              customdata: ddDangerHover,
+              hovertemplate: "%{customdata}<extra></extra>",
               xaxis: "x", yaxis: "y"
             });
           }
@@ -827,6 +850,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         xaxis: "x", yaxis: "y4"
       });
 
+      // Panel 5: 25-Day Active Distribution Days (color-coded: 0-2 green, 3-4 amber, 5+ magenta-red)
+      if (DATA.ftd_dd && DATA.ftd_dd.active_dd) {
+        const ddSeries = sliceTail(DATA.ftd_dd.active_dd, days);
+        const ddBarColors = ddSeries.map(v => {
+          if (v === null) return "#334155";
+          if (v >= 5) return "#e879f9";
+          if (v >= 3) return "#f59e0b";
+          return "#22c55e";
+        });
+        traces.push({
+          x: dates, y: ddSeries, name: "25日活躍DD",
+          type: "bar", marker: { color: ddBarColors },
+          hovertemplate: `25日活躍 DD: %{y:.0f} 天<extra></extra>`,
+          xaxis: "x", yaxis: "y5"
+        });
+      }
+
       const layout = {
         paper_bgcolor: "rgba(0,0,0,0)",
         plot_bgcolor: "#0f172a",
@@ -834,11 +874,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         margin: { l: 58, r: 66, t: 24, b: 44 },
         hovermode: "x unified",
         showlegend: true,
-        legend: { orientation: "h", y: 1.03, x: 0, font: { size: 13 } },
+        legend: { orientation: "h", y: 1.03, x: 0, font: { size: 12 } },
         shapes,
         xaxis: {
           domain: [0, 1],
-          anchor: "y4",
+          anchor: "y5",
           gridcolor: "#1e293b",
           tickformat: days <= 30 ? "%m-%d" : "%Y-%m",  // 2026-12-21 Gemini CLI: Show month-day ticks for 1-month (25D) DD inspection
           hoverformat: "%Y-%m-%d",  // 2026-12-21 Gemini CLI: Show exact YYYY-MM-DD date on hover
@@ -848,10 +888,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           spikecolor: "#64748b",
           spikethickness: 1
         },
-        yaxis:  { domain: [0.60, 0.98], side: "right", gridcolor: "#1e293b", title: { text: "大盤指數", font: { size: 13 } }, tickformat: ",.0f" },
-        yaxis2: { domain: [0.40, 0.56], side: "right", gridcolor: "#1e293b", title: { text: "Net H/L", font: { size: 13 } } },
-        yaxis3: { domain: [0.20, 0.36], side: "right", gridcolor: "#1e293b", range: [0, 100], title: { text: `>${maWin}MA %`, font: { size: 13 } } },
-        yaxis4: { domain: [0.00, 0.16], side: "right", gridcolor: "#1e293b", title: { text: "漲跌比", font: { size: 13 } } },
+        yaxis:  { domain: [0.64, 0.98], side: "right", gridcolor: "#1e293b", title: { text: "大盤指數", font: { size: 13 } }, tickformat: ",.0f" },
+        yaxis2: { domain: [0.48, 0.60], side: "right", gridcolor: "#1e293b", title: { text: "Net H/L", font: { size: 13 } } },
+        yaxis3: { domain: [0.32, 0.44], side: "right", gridcolor: "#1e293b", range: [0, 100], title: { text: `>${maWin}MA %`, font: { size: 13 } } },
+        yaxis4: { domain: [0.16, 0.28], side: "right", gridcolor: "#1e293b", title: { text: "漲跌比", font: { size: 13 } } },
+        yaxis5: { domain: [0.00, 0.12], side: "right", gridcolor: "#1e293b", title: { text: "活躍DD", font: { size: 13 } }, rangemode: "tozero" },
       };
 
       Plotly.newPlot("main-chart", traces, layout, { responsive: true, displaylogo: false });
