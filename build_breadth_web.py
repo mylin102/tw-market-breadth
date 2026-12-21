@@ -614,7 +614,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         xaxis: { gridcolor: "#1e293b", tickformat: "%Y-%m", hoverformat: "%Y-%m-%d" },
         yaxis: { gridcolor: "#1e293b", side: "right", tickformat: ",.0f" },
         legend: { orientation: "h", y: -0.08, x: 0, font: { size: 12 } },
-        hovermode: "x unified"
+        hovermode: "x unified",
+        hoverlabel: { bgcolor: "#f8fafc", bordercolor: "#94a3b8", font: { color: "#334155", size: 14 } }  // 2026-12-21 Gemini CLI: Medium-dark gray hover text for readability
       };
       Plotly.newPlot(el, traces, layout, { responsive: true, displaylogo: false });
     }
@@ -873,6 +874,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         font: { color: "#e2e8f0", size: 13 },
         margin: { l: 58, r: 66, t: 24, b: 44 },
         hovermode: "x unified",
+        hoverlabel: { bgcolor: "#f8fafc", bordercolor: "#94a3b8", font: { color: "#334155", size: 14 } },  // 2026-12-21 Gemini CLI: Medium-dark gray hover text for readability
         showlegend: true,
         legend: { orientation: "h", y: 1.03, x: 0, font: { size: 12 } },
         shapes,
