@@ -42,5 +42,6 @@ jobs:
             echo "No changes to docs/index.html"
           else
             git commit -m "chore: update Taiwan market breadth ($(date -u +'%Y-%m-%d'))"
+            git pull --rebase --autostash origin main
             git push
           fi

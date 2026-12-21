@@ -246,7 +246,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       border: 1px solid var(--border);
     }
     .ctrl-group { display: flex; align-items: center; gap: 8px; font-size: 15px; }
-    select {
+    /* 2026-12-22 Gemini CLI: Top market switcher nav tabs for TW / S&P 500 / NASDAQ 100 */
+    .market-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .market-tab {
+      display: inline-block;
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .market-tab:hover { color: var(--text); border-color: var(--blue); }
+    .market-tab.active {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    select, input[type="date"] {
       background: #0f172a;
       color: var(--text);
       border: 1px solid var(--border);
@@ -255,6 +280,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       font-size: 15px;
       cursor: pointer;
     }
+    .custom-range { display: none; align-items: center; gap: 6px; }
+    .custom-range.visible { display: flex; }
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -357,6 +384,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </head>
 <body>
   <div class="container">
+    <!-- 2026-12-22 Gemini CLI: Multi-market navigation bar -->
+    <nav class="market-nav" aria-label="市場切換">
+      <a class="market-tab" data-market="TW" href="index.html">台股 TWSE (^TWII)</a>
+      <a class="market-tab" data-market="SP500" href="sp500.html">S&amp;P 500 (^GSPC)</a>
+      <a class="market-tab" data-market="NASDAQ" href="nasdaq.html">NASDAQ 100 (^NDX)</a>
+    </nav>
     <header>
       <div>
         <h1 id="page-title"></h1>
@@ -387,7 +420,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <option value="60">近 3 個月</option>
             <option value="120" selected>近 6 個月</option>
             <option value="250">近 1 年</option>
+            <option value="custom">自訂區間</option>
           </select>
+          <!-- 2026-12-22 Gemini CLI: Custom date range pickers shown when range-select == custom -->
+          <span class="custom-range" id="custom-range-box">
+            <input type="date" id="start-date" aria-label="起始日期" />
+            <span>～</span>
+            <input type="date" id="end-date" aria-label="結束日期" />
+          </span>
         </div>
       </div>
     </header>
@@ -507,6 +547,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("footer-info").textContent =
       `最新交易日：${DATA.latest_date} ｜ 統計家數：${DATA.latest_stock_count} 檔`;
 
+    // 2026-12-22 Gemini CLI: Highlight active market tab and initialize custom date bounds
+    document.querySelectorAll(".market-tab").forEach(el => {
+      if (el.dataset.market === DATA.market) el.classList.add("active");
+    });
+    const startDateInput = document.getElementById("start-date");
+    const endDateInput = document.getElementById("end-date");
+    const customRangeBox = document.getElementById("custom-range-box");
+    startDateInput.min = DATA.start_date;
+    startDateInput.max = DATA.latest_date;
+    endDateInput.min = DATA.start_date;
+    endDateInput.max = DATA.latest_date;
+    const defaultStartIdx = Math.max(0, DATA.dates.length - 120);
+    startDateInput.value = DATA.dates[defaultStartIdx];
+    endDateInput.value = DATA.latest_date;
+
     function lastValid(arr) {
       for (let i = arr.length - 1; i >= 0; i--) {
         if (arr[i] !== null && arr[i] !== undefined) return { val: arr[i], idx: i };
@@ -521,9 +576,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return null;
     }
 
-    function sliceTail(arr, n) {
+    // 2026-12-22 Gemini CLI: Unified index-range slicer supporting both preset N-day windows and custom date range
+    function resolveSliceBounds() {
+      const mode = document.getElementById("range-select").value;
+      const total = DATA.dates.length;
+      if (mode === "custom") {
+        customRangeBox.classList.add("visible");
+        let s = startDateInput.value || DATA.start_date;
+        let e = endDateInput.value || DATA.latest_date;
+        if (s > e) { const tmp = s; s = e; e = tmp; }
+        let startIdx = DATA.dates.findIndex(d => d >= s);
+        if (startIdx < 0) startIdx = 0;
+        let endIdx = total - 1;
+        for (let i = total - 1; i >= 0; i--) {
+          if (DATA.dates[i] <= e) { endIdx = i; break; }
+        }
+        if (endIdx < startIdx) endIdx = startIdx;
+        return { start: startIdx, end: endIdx + 1 };
+      }
+      customRangeBox.classList.remove("visible");
+      const n = parseInt(mode, 10) || 120;
+      return { start: Math.max(0, total - n), end: total };
+    }
+
+    function sliceRange(arr, bounds) {
       if (!arr) return [];
-      return arr.slice(Math.max(0, arr.length - n));
+      return arr.slice(bounds.start, bounds.end);
     }
 
     // 2026-12-21 Gemini CLI: Next calendar day string so the final bar's color band has visible width
@@ -623,17 +701,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function renderMain() {
       const hlWin = document.getElementById("hl-select").value;
       const maWin = document.getElementById("ma-select").value;
-      const days = parseInt(document.getElementById("range-select").value, 10);
+      const bounds = resolveSliceBounds();
 
-      const dates = sliceTail(DATA.dates, days);
+      const dates = sliceRange(DATA.dates, bounds);
+      const visibleDays = dates.length;
       const hl = DATA.hl[hlWin];
-      const highs = sliceTail(hl.highs, days);
-      const lows = sliceTail(hl.lows, days);
-      const net = sliceTail(hl.net, days);
-      const pctMa = sliceTail(DATA.ma[maWin], days);
-      const adRatio = sliceTail(DATA.ad_ratio, days);
-      const adv = sliceTail(DATA.advances, days);
-      const dec = sliceTail(DATA.declines, days);
+      const highs = sliceRange(hl.highs, bounds);
+      const lows = sliceRange(hl.lows, bounds);
+      const net = sliceRange(hl.net, bounds);
+      const pctMa = sliceRange(DATA.ma[maWin], bounds);
+      const adRatio = sliceRange(DATA.ad_ratio, bounds);
+      const adv = sliceRange(DATA.advances, bounds);
+      const dec = sliceRange(DATA.declines, bounds);
 
       // Update KPI Cards
       if (DATA.index) {
@@ -693,9 +772,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
 
       // Build 5-color composite background for Panel 1, and pure breadth background for Panel 2
-      const idxClose = DATA.index ? sliceTail(DATA.index.close, days) : [];
-      const idxMa10 = DATA.index ? sliceTail(DATA.index.ma10, days) : [];
-      const idxMa20 = DATA.index ? sliceTail(DATA.index.ma20, days) : [];
+      const idxClose = DATA.index ? sliceRange(DATA.index.close, bounds) : [];
+      const idxMa10 = DATA.index ? sliceRange(DATA.index.ma10, bounds) : [];
+      const idxMa20 = DATA.index ? sliceRange(DATA.index.ma20, bounds) : [];
 
       const shapes = [];
       let latestSig = null;
@@ -743,13 +822,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         // 2026-12-21 Gemini CLI: Overlay FTD (green ▲), FTD Fail (orange ✕), normal DD (red ▼), & danger DD >=5 (purple ◆)
         if (DATA.ftd_dd) {
-          const isDD = sliceTail(DATA.ftd_dd.is_dd, days);
-          const isFTD = sliceTail(DATA.ftd_dd.is_ftd, days);
-          const isFTDFail = sliceTail(DATA.ftd_dd.is_ftd_fail || [], days);
-          const ftdFailRef = sliceTail(DATA.ftd_dd.ftd_fail_ref || [], days);
-          const activeDDSeries = sliceTail(DATA.ftd_dd.active_dd || [], days);
-          const pctChg = sliceTail(DATA.ftd_dd.pct_chg, days);
-          const rDays = sliceTail(DATA.ftd_dd.rally_day, days);
+          const isDD = sliceRange(DATA.ftd_dd.is_dd, bounds);
+          const isFTD = sliceRange(DATA.ftd_dd.is_ftd, bounds);
+          const isFTDFail = sliceRange(DATA.ftd_dd.is_ftd_fail || [], bounds);
+          const ftdFailRef = sliceRange(DATA.ftd_dd.ftd_fail_ref || [], bounds);
+          const activeDDSeries = sliceRange(DATA.ftd_dd.active_dd || [], bounds);
+          const pctChg = sliceRange(DATA.ftd_dd.pct_chg, bounds);
+          const rDays = sliceRange(DATA.ftd_dd.rally_day, bounds);
 
           const ddX = [], ddY = [], ddTxt = [];
           const ddDangerX = [], ddDangerY = [], ddDangerLabel = [], ddDangerHover = [];
@@ -818,7 +897,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
         }
       } else {
-        traces.push({ x: dates, y: sliceTail(DATA.stock_count, days), name: "統計家數", type: "scatter", mode: "lines", line: { color: "#f8fafc", width: 2 }, xaxis: "x", yaxis: "y" });
+        traces.push({ x: dates, y: sliceRange(DATA.stock_count, bounds), name: "統計家數", type: "scatter", mode: "lines", line: { color: "#f8fafc", width: 2 }, xaxis: "x", yaxis: "y" });
       }
 
       // Panel 2: Net Highs / Lows
@@ -853,7 +932,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Panel 5: 25-Day Active Distribution Days (color-coded: 0-2 green, 3-4 amber, 5+ magenta-red)
       if (DATA.ftd_dd && DATA.ftd_dd.active_dd) {
-        const ddSeries = sliceTail(DATA.ftd_dd.active_dd, days);
+        const ddSeries = sliceRange(DATA.ftd_dd.active_dd, bounds);
         const ddBarColors = ddSeries.map(v => {
           if (v === null) return "#334155";
           if (v >= 5) return "#e879f9";
@@ -882,7 +961,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           domain: [0, 1],
           anchor: "y5",
           gridcolor: "#1e293b",
-          tickformat: days <= 30 ? "%m-%d" : "%Y-%m",  // 2026-12-21 Gemini CLI: Show month-day ticks for 1-month (25D) DD inspection
+          tickformat: visibleDays <= 30 ? "%m-%d" : "%Y-%m",  // 2026-12-22 Gemini CLI: Show month-day ticks when visible window <= 30 trading days
           hoverformat: "%Y-%m-%d",  // 2026-12-21 Gemini CLI: Show exact YYYY-MM-DD date on hover
           showspikes: true,
           spikemode: "across",
@@ -903,6 +982,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("hl-select").addEventListener("change", renderMain);
     document.getElementById("ma-select").addEventListener("change", renderMain);
     document.getElementById("range-select").addEventListener("change", renderMain);
+    startDateInput.addEventListener("change", renderMain);
+    endDateInput.addEventListener("change", renderMain);
 
     renderMain();
     renderWeeklyTrend();
