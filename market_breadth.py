@@ -385,11 +385,15 @@ def compute_ftd_dd(
     is_dd = np.zeros(n, dtype=bool)
     active_dd_count = np.zeros(n, dtype=int)
     is_ftd = np.zeros(n, dtype=bool)
+    is_ftd_fail = np.zeros(n, dtype=bool)  # 2026-12-21 Gemini CLI: Track first close below an active FTD's low
+    ftd_fail_ref = [""] * n
     rally_day = np.zeros(n, dtype=int)
     pct_chg = np.full(n, np.nan)
 
     # Track active DDs as list of (day_index, dd_close)
     active_dds = []
+    # Track pending FTD validation: (ftd_idx, ftd_low, ftd_close, ftd_date_str)
+    pending_ftd = None
     # Track rally attempt state
     in_rally = False
     current_rally_day = 0
@@ -419,6 +423,17 @@ def compute_ftd_dd(
 
         active_dd_count[i] = len(active_dds)
 
+        # --- 2b. Check whether a recent FTD succeeded (+5% or >25D) or failed (close < FTD low) ---
+        if pending_ftd is not None:
+            f_idx, f_low, f_close, f_dt = pending_ftd
+            if close[i] < f_low:
+                is_ftd_fail[i] = True
+                ftd_fail_ref[i] = f_dt
+                pending_ftd = None
+            elif (i - f_idx) > dd_expire_days or close[i] >= f_close * (1.0 + dd_rally_expire_pct):
+                # FTD held up and followed through -> confirmed, stop failure watch
+                pending_ftd = None
+
         # --- 3. Track pullback & Rally Attempt / FTD ---
         in_pullback_now = (
             (not np.isnan(ma20[i]) and close[i] < ma20[i])
@@ -446,6 +461,7 @@ def compute_ftd_dd(
                 ):
                     is_ftd[i] = True
                     ftd_fired_in_rally = True
+                    pending_ftd = (i, low[i], close[i], df.index[i].strftime("%Y-%m-%d"))
 
         # Start Day 1 of rally attempt on an up-close day after a pullback
         if not in_rally and was_in_pullback and chg > 0:
@@ -463,6 +479,8 @@ def compute_ftd_dd(
             "is_dd": is_dd,
             "active_dd_count": active_dd_count,
             "is_ftd": is_ftd,
+            "is_ftd_fail": is_ftd_fail,
+            "ftd_fail_ref": ftd_fail_ref,
             "rally_day": rally_day,
         },
         index=df.index,

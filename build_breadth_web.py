@@ -158,6 +158,8 @@ def build_payload(db_path, market, display_days=250):
             ftd_dd_payload = {
                 "is_dd": [bool(x) if pd.notna(x) else False for x in aligned_fd["is_dd"]],
                 "is_ftd": [bool(x) if pd.notna(x) else False for x in aligned_fd["is_ftd"]],
+                "is_ftd_fail": [bool(x) if pd.notna(x) else False for x in aligned_fd["is_ftd_fail"]],
+                "ftd_fail_ref": [str(x) if pd.notna(x) and x else "" for x in aligned_fd["ftd_fail_ref"]],
                 "active_dd": _clean_series(aligned_fd["active_dd_count"].ffill()),
                 "rally_day": _clean_series(aligned_fd["rally_day"].ffill()),
                 "pct_chg": _clean_series(aligned_fd["pct_chg"] * 100.0),
@@ -476,10 +478,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <p>對應中長期趨勢（約季線與年線等級），隱藏雜訊只看均線斜率：<span class="pos">綠線向上</span>＝中長期多頭；<span class="neg">紅線向下</span>＝轉弱修正。當 13 週線翻紅向下逼近 40 週線時，日線反彈宜先保守看待。</p>
         </div>
         <div class="guide-item">
-          <h3>6. FTD（確認反彈日）與 DD（出貨日）</h3>
+          <h3>6. FTD（確認反彈）、FTD 失敗與 DD（出貨日）</h3>
           <p>
-            <b style="color:#22c55e;">▲ FTD（Follow-Through Day）</b>：下跌回檔後反彈嘗試第 4～15 天，大盤單日漲幅 &ge; +1.25% 且成交量高於前日，為經典波段轉折確認訊號。<br/>
-            <b style="color:#ef4444;">▼ DD（Distribution Day）</b>：大盤跌幅 &le; -0.2% 且量增，代表機構出貨。統計近 25 交易日內未失效（未反彈 +5%）的活躍天數：0～2 天健康、3～4 天警戒、5 天以上高風險。
+            <b style="color:#22c55e;">▲ FTD</b>：回檔後反彈第 4～15 天，漲幅 &ge; +1.25% 且量增。<br/>
+            <b style="color:#f97316;">✕ FTD 失敗</b>：FTD 觸發後 25 交易日內（尚未續漲 +5% 前）收盤跌破該 FTD 當日低點，代表反彈失敗須停損。<br/>
+            <b style="color:#ef4444;">▼ DD（出貨日）</b>：跌幅 &le; -0.2% 且量增；近 25 日活躍 DD 0～2 天健康、3～4 天警戒、5 天以上高風險。
           </p>
         </div>
         <div class="guide-item">
@@ -735,15 +738,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           { x: dates, y: idxMa20, name: "20MA", type: "scatter", mode: "lines", line: { color: "#38bdf8", width: 1.5 }, hovertemplate: `20MA: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" }
         );
 
-        // 2026-12-21 Gemini CLI: Overlay FTD (green up triangle) & DD (red down triangle) markers on Panel 1
+        // 2026-12-21 Gemini CLI: Overlay FTD (green up), FTD Fail (orange X), & DD (red down) markers on Panel 1
         if (DATA.ftd_dd) {
           const isDD = sliceTail(DATA.ftd_dd.is_dd, days);
           const isFTD = sliceTail(DATA.ftd_dd.is_ftd, days);
+          const isFTDFail = sliceTail(DATA.ftd_dd.is_ftd_fail || [], days);
+          const ftdFailRef = sliceTail(DATA.ftd_dd.ftd_fail_ref || [], days);
           const pctChg = sliceTail(DATA.ftd_dd.pct_chg, days);
           const rDays = sliceTail(DATA.ftd_dd.rally_day, days);
 
           const ddX = [], ddY = [], ddTxt = [];
           const ftdX = [], ftdY = [], ftdTxt = [];
+          const failX = [], failY = [], failTxt = [];
           for (let i = 0; i < dates.length; i++) {
             if (idxClose[i] === null) continue;
             if (isDD[i]) {
@@ -756,12 +762,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               ftdY.push(idxClose[i] * 0.985);
               ftdTxt.push(`▲ FTD 確認反彈日 (第${rDays[i]}天 +${pctChg[i] !== null ? pctChg[i].toFixed(2) : ""}% 量增)`);
             }
+            if (isFTDFail[i]) {
+              failX.push(dates[i]);
+              failY.push(idxClose[i] * 0.985);
+              failTxt.push(`✕ FTD 失敗 (收盤跌破 ${ftdFailRef[i]} FTD 低點)`);
+            }
           }
           if (ftdX.length > 0) {
             traces.push({
               x: ftdX, y: ftdY, name: "FTD 確認反彈", type: "scatter", mode: "markers",
               marker: { symbol: "triangle-up", size: 13, color: "#22c55e", line: { color: "#0f172a", width: 1.2 } },
               text: ftdTxt, hovertemplate: "%{text}<extra></extra>",
+              xaxis: "x", yaxis: "y"
+            });
+          }
+          if (failX.length > 0) {
+            traces.push({
+              x: failX, y: failY, name: "FTD 失敗", type: "scatter", mode: "markers",
+              marker: { symbol: "x", size: 12, color: "#f97316", line: { color: "#0f172a", width: 1 } },
+              text: failTxt, hovertemplate: "%{text}<extra></extra>",
               xaxis: "x", yaxis: "y"
             });
           }
