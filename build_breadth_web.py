@@ -13,7 +13,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-from market_breadth import calculate_market_breadth, resolve_breadth_db_path
+from market_breadth import calculate_market_breadth, resolve_breadth_db_path, compute_ftd_dd
 
 
 # 2026-12-21 Gemini CLI: Market metadata table (config-driven, no hardcoded fallbacks inside logic)
@@ -134,6 +134,7 @@ def build_payload(db_path, market, display_days=250):
     index_df = fetch_index_history(meta["index_ticker"], period="3y")
 
     idx_payload = None
+    ftd_dd_payload = None
     if not index_df.empty and "Close" in index_df.columns:
         # 2026-12-21 Gemini CLI: Forward-fill reindexed MAs alongside Close to avoid single-day Yahoo index gaps
         idx_close = index_df["Close"].reindex(view_index).ffill()
@@ -145,6 +146,26 @@ def build_payload(db_path, market, display_days=250):
             "ma10": _clean_series(idx_ma10),
             "ma20": _clean_series(idx_ma20),
         }
+
+        # 2026-12-21 Gemini CLI: Compute IBD FTD & Distribution Days on full index history, then align to view
+        ftd_dd_df = compute_ftd_dd(index_df)
+        if not ftd_dd_df.empty:
+            aligned_fd = ftd_dd_df.reindex(view_index)
+            ftd_dates = [d.strftime("%Y-%m-%d") for d, flag in aligned_fd["is_ftd"].items() if flag is True]
+            dd_dates = [d.strftime("%Y-%m-%d") for d, flag in aligned_fd["is_dd"].items() if flag is True]
+            latest_valid_dd = aligned_fd["active_dd_count"].dropna()
+            latest_valid_rd = aligned_fd["rally_day"].dropna()
+            ftd_dd_payload = {
+                "is_dd": [bool(x) if pd.notna(x) else False for x in aligned_fd["is_dd"]],
+                "is_ftd": [bool(x) if pd.notna(x) else False for x in aligned_fd["is_ftd"]],
+                "active_dd": _clean_series(aligned_fd["active_dd_count"].ffill()),
+                "rally_day": _clean_series(aligned_fd["rally_day"].ffill()),
+                "pct_chg": _clean_series(aligned_fd["pct_chg"] * 100.0),
+                "latest_active_dd": int(latest_valid_dd.iloc[-1]) if not latest_valid_dd.empty else 0,
+                "latest_rally_day": int(latest_valid_rd.iloc[-1]) if not latest_valid_rd.empty else 0,
+                "last_ftd_date": ftd_dates[-1] if ftd_dates else None,
+                "last_dd_date": dd_dates[-1] if dd_dates else None,
+            }
 
     weekly_trend = compute_weekly_trend(index_df)
 
@@ -165,6 +186,7 @@ def build_payload(db_path, market, display_days=250):
         "hl": hl_data,
         "ma": ma_data,
         "index": idx_payload,
+        "ftd_dd": ftd_dd_payload,
         "weekly_trend": weekly_trend,
     }
 
@@ -393,6 +415,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="kpi-value" id="kpi-ad-val">-</div>
         <div class="kpi-sub" id="kpi-ad-sub">-</div>
       </div>
+      <div class="kpi-card">
+        <div class="kpi-label">25日活躍出貨日 (DD) / FTD</div>
+        <div class="kpi-value" id="kpi-dd-val">-</div>
+        <div class="kpi-sub" id="kpi-dd-sub">-</div>
+      </div>
     </section>
 
     <section class="charts-layout">
@@ -448,7 +475,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <p>對應中長期趨勢（約季線與年線等級），隱藏雜訊只看均線斜率：<span class="pos">綠線向上</span>＝中長期多頭；<span class="neg">紅線向下</span>＝轉弱修正。當 13 週線翻紅向下逼近 40 週線時，日線反彈宜先保守看待。</p>
         </div>
         <div class="guide-item">
-          <h3>6. 操作提示</h3>
+          <h3>6. FTD（確認反彈日）與 DD（出貨日）</h3>
+          <p>
+            <b style="color:#22c55e;">▲ FTD（Follow-Through Day）</b>：下跌回檔後反彈嘗試第 4～15 天，大盤單日漲幅 &ge; +1.25% 且成交量高於前日，為經典波段轉折確認訊號。<br/>
+            <b style="color:#ef4444;">▼ DD（Distribution Day）</b>：大盤跌幅 &le; -0.2% 且量增，代表機構出貨。統計近 25 交易日內未失效（未反彈 +5%）的活躍天數：0～2 天健康、3～4 天警戒、5 天以上高風險。
+          </p>
+        </div>
+        <div class="guide-item">
+          <h3>7. 操作提示</h3>
           <p>預設顯示<b>近 6 個月（120 交易日）</b>以保持畫面清晰，右上角可隨時切回近 3 個月或近 1 年。在圖表上直接<b>左鍵拖曳</b>可放大局部區間，<b>連點兩下</b>還原視角。</p>
         </div>
       </div>
@@ -638,6 +672,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("kpi-ad-sub").textContent =
         lAd.idx >= 0 ? `上漲 ${Math.round(adv[lAd.idx])} 檔 ／ 下跌 ${Math.round(dec[lAd.idx])} 檔` : "-";
 
+      // Update FTD & Active DD KPI Card
+      const ddEl = document.getElementById("kpi-dd-val");
+      const ddSubEl = document.getElementById("kpi-dd-sub");
+      if (DATA.ftd_dd) {
+        const ddCnt = DATA.ftd_dd.latest_active_dd;
+        ddEl.textContent = `${ddCnt} 天`;
+        ddEl.className = "kpi-value " + (ddCnt >= 5 ? "neg" : ddCnt >= 3 ? "warn" : "pos");
+        const ftdTxt = DATA.ftd_dd.last_ftd_date ? `最近 FTD: ${DATA.ftd_dd.last_ftd_date}` : "近1年無 FTD";
+        const rdTxt = DATA.ftd_dd.latest_rally_day > 0 ? ` · 反彈第${DATA.ftd_dd.latest_rally_day}天` : "";
+        ddSubEl.textContent = `${ftdTxt}${rdTxt}`;
+      } else {
+        ddEl.textContent = "-";
+        ddSubEl.textContent = "無指數成交量資料";
+      }
+
       // Build 5-color composite background for Panel 1, and pure breadth background for Panel 2
       const idxClose = DATA.index ? sliceTail(DATA.index.close, days) : [];
       const idxMa10 = DATA.index ? sliceTail(DATA.index.ma10, days) : [];
@@ -684,6 +733,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           { x: dates, y: idxMa10, name: "10MA", type: "scatter", mode: "lines", line: { color: "#f59e0b", width: 1.5 }, hovertemplate: `10MA: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" },
           { x: dates, y: idxMa20, name: "20MA", type: "scatter", mode: "lines", line: { color: "#38bdf8", width: 1.5 }, hovertemplate: `20MA: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" }
         );
+
+        // 2026-12-21 Gemini CLI: Overlay FTD (green up triangle) & DD (red down triangle) markers on Panel 1
+        if (DATA.ftd_dd) {
+          const isDD = sliceTail(DATA.ftd_dd.is_dd, days);
+          const isFTD = sliceTail(DATA.ftd_dd.is_ftd, days);
+          const pctChg = sliceTail(DATA.ftd_dd.pct_chg, days);
+          const rDays = sliceTail(DATA.ftd_dd.rally_day, days);
+
+          const ddX = [], ddY = [], ddTxt = [];
+          const ftdX = [], ftdY = [], ftdTxt = [];
+          for (let i = 0; i < dates.length; i++) {
+            if (idxClose[i] === null) continue;
+            if (isDD[i]) {
+              ddX.push(dates[i]);
+              ddY.push(idxClose[i] * 1.012);
+              ddTxt.push(`▼ DD 出貨日 (${pctChg[i] !== null ? pctChg[i].toFixed(2) : ""}% 量增)`);
+            }
+            if (isFTD[i]) {
+              ftdX.push(dates[i]);
+              ftdY.push(idxClose[i] * 0.985);
+              ftdTxt.push(`▲ FTD 確認反彈日 (第${rDays[i]}天 +${pctChg[i] !== null ? pctChg[i].toFixed(2) : ""}% 量增)`);
+            }
+          }
+          if (ftdX.length > 0) {
+            traces.push({
+              x: ftdX, y: ftdY, name: "FTD 確認反彈", type: "scatter", mode: "markers",
+              marker: { symbol: "triangle-up", size: 13, color: "#22c55e", line: { color: "#0f172a", width: 1.2 } },
+              text: ftdTxt, hovertemplate: "%{text}<extra></extra>",
+              xaxis: "x", yaxis: "y"
+            });
+          }
+          if (ddX.length > 0) {
+            traces.push({
+              x: ddX, y: ddY, name: "DD 出貨日", type: "scatter", mode: "markers",
+              marker: { symbol: "triangle-down", size: 9, color: "#ef4444", line: { color: "#0f172a", width: 1 } },
+              text: ddTxt, hovertemplate: "%{text}<extra></extra>",
+              xaxis: "x", yaxis: "y"
+            });
+          }
+        }
       } else {
         traces.push({ x: dates, y: sliceTail(DATA.stock_count, days), name: "統計家數", type: "scatter", mode: "lines", line: { color: "#f8fafc", width: 2 }, xaxis: "x", yaxis: "y" });
       }

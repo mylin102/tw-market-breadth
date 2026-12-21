@@ -344,3 +344,127 @@ def build_breadth_figure(
 
     fig.subplots_adjust(left=0.07, right=0.97, top=0.94, bottom=0.09)
     return fig
+
+
+def compute_ftd_dd(
+    index_df,
+    dd_drop_threshold=-0.002,
+    dd_expire_days=25,
+    dd_rally_expire_pct=0.05,
+    ftd_gain_threshold=0.0125,
+    ftd_min_day=4,
+    ftd_max_day=15,
+):
+    """
+    2026-12-21 Gemini CLI: Compute William O'Neil / IBD-standard Distribution Days (DD)
+    and Follow-Through Days (FTD) on benchmark index OHLCV history.
+
+    Rules:
+    - DD: Close pct change <= -0.2% AND Volume > prior day Volume (both > 0).
+          Expires after 25 trading days OR when index rallies >= +5% above the DD close.
+    - FTD: After a pullback (Close < 20MA or making a 10-day low), Day 1 begins on an up-close
+           day establishing `rally_low = min(Low_t, Low_{t-1})`. If price stays >= rally_low,
+           the first day between Day 4 and Day 15 with gain >= +1.25% on higher volume
+           triggers an FTD. Undercutting `rally_low` resets the rally attempt.
+    """
+    if index_df is None or index_df.empty or "Close" not in index_df.columns:
+        return pd.DataFrame()
+
+    df = index_df.copy()
+    df.index = pd.to_datetime(df.index).tz_localize(None)
+    df = df.sort_index()
+    df = df.dropna(subset=["Close"])
+
+    close = df["Close"].astype(float).values
+    low = df["Low"].astype(float).values if "Low" in df.columns else close.copy()
+    vol = df["Volume"].astype(float).values if "Volume" in df.columns else np.zeros(len(df))
+    ma20 = pd.Series(close).rolling(20).mean().values
+    roll_low10 = pd.Series(low).rolling(10).min().values
+
+    n = len(df)
+    is_dd = np.zeros(n, dtype=bool)
+    active_dd_count = np.zeros(n, dtype=int)
+    is_ftd = np.zeros(n, dtype=bool)
+    rally_day = np.zeros(n, dtype=int)
+    pct_chg = np.full(n, np.nan)
+
+    # Track active DDs as list of (day_index, dd_close)
+    active_dds = []
+    # Track rally attempt state
+    in_rally = False
+    current_rally_day = 0
+    rally_low = np.nan
+    ftd_fired_in_rally = False
+    was_in_pullback = False
+
+    for i in range(1, n):
+        if close[i - 1] <= 0:
+            continue
+        chg = (close[i] - close[i - 1]) / close[i - 1]
+        pct_chg[i] = chg
+        valid_vol = (vol[i] > 0) and (vol[i - 1] > 0)
+        vol_up = valid_vol and (vol[i] > vol[i - 1])
+
+        # --- 1. Expire old DDs (25 trading days OR +5% rally above DD close) ---
+        active_dds = [
+            (dd_idx, dd_px)
+            for (dd_idx, dd_px) in active_dds
+            if (i - dd_idx) <= dd_expire_days and close[i] < dd_px * (1.0 + dd_rally_expire_pct)
+        ]
+
+        # --- 2. Check new DD ---
+        if chg <= dd_drop_threshold and vol_up:
+            is_dd[i] = True
+            active_dds.append((i, close[i]))
+
+        active_dd_count[i] = len(active_dds)
+
+        # --- 3. Track pullback & Rally Attempt / FTD ---
+        in_pullback_now = (
+            (not np.isnan(ma20[i]) and close[i] < ma20[i])
+            or (not np.isnan(roll_low10[i]) and low[i] <= roll_low10[i])
+        )
+        if in_pullback_now and chg < 0:
+            was_in_pullback = True
+
+        if in_rally:
+            # 2026-12-21 Gemini CLI: Reset rally state on undercut OR when a completed/expired rally enters a new pullback
+            if low[i] < rally_low or (
+                (ftd_fired_in_rally or current_rally_day > ftd_max_day) and in_pullback_now and chg < 0
+            ):
+                in_rally = False
+                current_rally_day = 0
+                ftd_fired_in_rally = False
+                was_in_pullback = True
+            else:
+                current_rally_day += 1
+                if (
+                    not ftd_fired_in_rally
+                    and ftd_min_day <= current_rally_day <= ftd_max_day
+                    and chg >= ftd_gain_threshold
+                    and vol_up
+                ):
+                    is_ftd[i] = True
+                    ftd_fired_in_rally = True
+
+        # Start Day 1 of rally attempt on an up-close day after a pullback
+        if not in_rally and was_in_pullback and chg > 0:
+            in_rally = True
+            current_rally_day = 1
+            rally_low = min(low[i], low[i - 1])
+            ftd_fired_in_rally = False
+            was_in_pullback = False
+
+        rally_day[i] = current_rally_day
+
+    return pd.DataFrame(
+        {
+            "pct_chg": pct_chg,
+            "is_dd": is_dd,
+            "active_dd_count": active_dd_count,
+            "is_ftd": is_ftd,
+            "rally_day": rally_day,
+        },
+        index=df.index,
+    )
+
