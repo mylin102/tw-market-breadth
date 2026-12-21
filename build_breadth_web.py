@@ -135,9 +135,10 @@ def build_payload(db_path, market, display_days=250):
 
     idx_payload = None
     if not index_df.empty and "Close" in index_df.columns:
+        # 2026-12-21 Gemini CLI: Forward-fill reindexed MAs alongside Close to avoid single-day Yahoo index gaps
         idx_close = index_df["Close"].reindex(view_index).ffill()
-        idx_ma10 = index_df["Close"].rolling(10).mean().reindex(view_index)
-        idx_ma20 = index_df["Close"].rolling(20).mean().reindex(view_index)
+        idx_ma10 = index_df["Close"].rolling(10).mean().reindex(view_index).ffill()
+        idx_ma20 = index_df["Close"].rolling(20).mean().reindex(view_index).ffill()
         idx_payload = {
             "ticker": meta["index_ticker"],
             "close": _clean_series(idx_close),
