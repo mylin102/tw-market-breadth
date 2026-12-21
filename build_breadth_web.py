@@ -1,0 +1,801 @@
+"""
+Static HTML generator for the Taiwan (and multi-market) Market Breadth Web Dashboard.
+
+2026-12-21 Gemini CLI: Created to generate a self-contained, GitHub-Pages-ready
+interactive HTML preview (`docs/index.html`) using Plotly.js, reusing the exact
+breadth calculations from `market_breadth.py`.
+"""
+
+import argparse
+import json
+import os
+import sys
+import numpy as np
+import pandas as pd
+
+from market_breadth import calculate_market_breadth, resolve_breadth_db_path
+
+
+# 2026-12-21 Gemini CLI: Market metadata table (config-driven, no hardcoded fallbacks inside logic)
+MARKET_META = {
+    "TW": {
+        "index_ticker": "^TWII",
+        "title": "台股大盤市場廣度儀表板",
+        "subtitle": "台灣加權指數 (TWSE) · 上市全市場統計",
+    },
+    "SP500": {
+        "index_ticker": "^GSPC",
+        "title": "S&P 500 市場廣度儀表板",
+        "subtitle": "S&P 500 Index (^GSPC)",
+    },
+    "NASDAQ": {
+        "index_ticker": "^NDX",
+        "title": "NASDAQ 100 市場廣度儀表板",
+        "subtitle": "NASDAQ 100 Index (^NDX)",
+    },
+}
+
+
+def _clean_series(series):
+    """Convert pandas Series to JSON-safe list (NaN -> None, rounded floats)."""
+    out = []
+    for v in series:
+        if pd.isna(v) or np.isinf(v):
+            out.append(None)
+        else:
+            out.append(round(float(v), 4))
+    return out
+
+
+def fetch_index_history(index_ticker, period="3y"):
+    """
+    2026-12-21 Gemini CLI: Fetch benchmark index history via yfinance.
+    Returns empty DataFrame gracefully if offline.
+    """
+    try:
+        import yfinance as yf
+
+        df = yf.Ticker(index_ticker).history(period=period)
+        if df is not None and not df.empty:
+            df.index = pd.to_datetime(df.index).tz_localize(None)
+            return df
+    except Exception as e:
+        print(f"Warning: could not fetch index {index_ticker}: {e}", flush=True)
+    return pd.DataFrame()
+
+
+def compute_weekly_trend(index_df):
+    """
+    2026-12-21 Gemini CLI: Compute 13-week and 40-week SMA (matching the right panel
+    of the TradingView layout: green when rising, red when falling).
+    """
+    if index_df is None or index_df.empty or "Close" not in index_df.columns:
+        return None
+
+    weekly_close = index_df["Close"].resample("W-FRI").last().dropna()
+    if len(weekly_close) < 42:
+        return None
+
+    ma13 = weekly_close.rolling(13).mean()
+    ma40 = weekly_close.rolling(40).mean()
+
+    # Keep latest ~104 weeks (~2 years) for clean trend view
+    w_df = pd.DataFrame({"close": weekly_close, "ma13": ma13, "ma40": ma40}).dropna().tail(104)
+    if w_df.empty:
+        return None
+
+    return {
+        "dates": [d.strftime("%Y-%m-%d") for d in w_df.index],
+        "close": _clean_series(w_df["close"]),
+        "ma13": _clean_series(w_df["ma13"]),
+        "ma40": _clean_series(w_df["ma40"]),
+    }
+
+
+def build_payload(db_path, market, display_days=250):
+    """
+    2026-12-21 Gemini CLI: Precompute breadth series across selectable windows
+    so the static HTML page can switch windows instantaneously without a backend.
+    """
+    if market not in MARKET_META:
+        raise ValueError(f"Unsupported market '{market}'. Valid options: {list(MARKET_META.keys())}")
+
+    meta = MARKET_META[market]
+    resolved_db = resolve_breadth_db_path(db_path, market)
+
+    hl_windows = [20, 60, 120, 200]
+    ma_windows = [20, 60, 200]
+
+    # Base calculation to establish canonical date index & A/D ratio
+    base_df = calculate_market_breadth(resolved_db, market=market, high_low_window=60, ma_window=200)
+    if base_df.empty:
+        raise RuntimeError(f"No breadth data available for market={market} in {resolved_db}")
+
+    view_index = base_df.tail(display_days).index
+    dates_str = [d.strftime("%Y-%m-%d") for d in view_index]
+
+    hl_data = {}
+    for w in hl_windows:
+        bdf = calculate_market_breadth(resolved_db, market=market, high_low_window=w, ma_window=200)
+        sub = bdf.reindex(view_index)
+        hl_data[str(w)] = {
+            "highs": _clean_series(sub["highs"]),
+            "lows": _clean_series(sub["lows"]),
+            "net": _clean_series(sub["net_highs_lows"]),
+        }
+
+    ma_data = {}
+    for w in ma_windows:
+        bdf = calculate_market_breadth(resolved_db, market=market, high_low_window=60, ma_window=w)
+        sub = bdf.reindex(view_index)
+        ma_data[str(w)] = _clean_series(sub["pct_above_ma"])
+
+    sub_base = base_df.reindex(view_index)
+    index_df = fetch_index_history(meta["index_ticker"], period="3y")
+
+    idx_payload = None
+    if not index_df.empty and "Close" in index_df.columns:
+        idx_close = index_df["Close"].reindex(view_index).ffill()
+        idx_ma10 = index_df["Close"].rolling(10).mean().reindex(view_index)
+        idx_ma20 = index_df["Close"].rolling(20).mean().reindex(view_index)
+        idx_payload = {
+            "ticker": meta["index_ticker"],
+            "close": _clean_series(idx_close),
+            "ma10": _clean_series(idx_ma10),
+            "ma20": _clean_series(idx_ma20),
+        }
+
+    weekly_trend = compute_weekly_trend(index_df)
+
+    return {
+        "market": market,
+        "title": meta["title"],
+        "subtitle": meta["subtitle"],
+        "index_ticker": meta["index_ticker"],
+        "latest_date": dates_str[-1],
+        "start_date": dates_str[0],
+        "trading_days": len(dates_str),
+        "latest_stock_count": int(sub_base["stock_count"].dropna().iloc[-1]),
+        "dates": dates_str,
+        "stock_count": _clean_series(sub_base["stock_count"]),
+        "advances": _clean_series(sub_base["advances"]),
+        "declines": _clean_series(sub_base["declines"]),
+        "ad_ratio": _clean_series(sub_base["ad_ratio"]),
+        "hl": hl_data,
+        "ma": ma_data,
+        "index": idx_payload,
+        "weekly_trend": weekly_trend,
+    }
+
+
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>__PAGE_TITLE__</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 24px 36px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+    }
+    .container { max-width: 1520px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: 0.3px; }
+    .subtitle { color: var(--muted); font-size: 15px; margin-top: 4px; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      background: var(--card);
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    .ctrl-group { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+    select {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi-label { color: var(--muted); font-size: 14px; margin-bottom: 6px; }
+    .kpi-value { font-size: 28px; font-weight: 700; }
+    .kpi-sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .warn { color: var(--amber); }
+    /* 2026-12-21 Gemini CLI: 5-level composite signal color pills */
+    .sig-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 13px; color: #cbd5e1; align-items: center; }
+    .sig-dot { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
+    .c-dg { background: #16a34a; }
+    .c-lg { background: #86efac; }
+    .c-yl { background: #facc15; }
+    .c-lr { background: #fca5a5; }
+    .c-dr { background: #dc2626; }
+    .charts-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 2.35fr) minmax(320px, 1fr);
+      gap: 16px;
+      align-items: stretch;
+    }
+    @media (max-width: 1120px) {
+      .charts-layout { grid-template-columns: 1fr; }
+    }
+    .panel-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .panel-title {
+      font-size: 17px;
+      font-weight: 700;
+      margin: 2px 6px 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .panel-hint { font-size: 13px; color: var(--muted); font-weight: 400; }
+    #main-chart { width: 100%; height: 860px; }
+    #weekly-chart { width: 100%; height: 860px; }
+    /* 2026-12-21 Gemini CLI: Readable indicator & parameter guide cards */
+    .guide-section {
+      margin-top: 20px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+    .guide-section h2 {
+      margin: 0 0 12px;
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+    }
+    .guide-item {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-size: 15px;
+    }
+    .guide-item h3 {
+      margin: 0 0 6px;
+      font-size: 16px;
+      color: var(--blue);
+    }
+    .guide-item p {
+      margin: 0;
+      color: #cbd5e1;
+      line-height: 1.6;
+    }
+    footer {
+      margin-top: 18px;
+      color: var(--muted);
+      font-size: 14px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1 id="page-title"></h1>
+        <div class="subtitle" id="page-subtitle"></div>
+      </div>
+      <div class="controls">
+        <div class="ctrl-group">
+          <label for="hl-select">創高/創低週期:</label>
+          <select id="hl-select">
+            <option value="20">20 日</option>
+            <option value="60" selected>60 日</option>
+            <option value="120">120 日</option>
+            <option value="200">200 日</option>
+          </select>
+        </div>
+        <div class="ctrl-group">
+          <label for="ma-select">均線比例 (MMTH):</label>
+          <select id="ma-select">
+            <option value="20">20 日線</option>
+            <option value="60">60 日線</option>
+            <option value="200" selected>200 日線</option>
+          </select>
+        </div>
+        <div class="ctrl-group">
+          <label for="range-select">顯示區間:</label>
+          <select id="range-select">
+            <option value="60">近 3 個月</option>
+            <option value="120" selected>近 6 個月</option>
+            <option value="250">近 1 年</option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">今日五色疊加燈號</div>
+        <div class="kpi-value" id="kpi-sig-val" style="font-size:24px;">-</div>
+        <div class="kpi-sub" id="kpi-sig-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" id="kpi-idx-label">大盤收盤</div>
+        <div class="kpi-value" id="kpi-idx-val">-</div>
+        <div class="kpi-sub" id="kpi-idx-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" id="kpi-nhnl-label">Net Highs / Lows</div>
+        <div class="kpi-value" id="kpi-nhnl-val">-</div>
+        <div class="kpi-sub" id="kpi-nhnl-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" id="kpi-ma-label">站上 200 日線比例</div>
+        <div class="kpi-value" id="kpi-ma-val">-</div>
+        <div class="kpi-sub" id="kpi-ma-sub">50% 以上偏多 / 以下偏空</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">漲跌家數比 (ADRN)</div>
+        <div class="kpi-value" id="kpi-ad-val">-</div>
+        <div class="kpi-sub" id="kpi-ad-sub">-</div>
+      </div>
+    </section>
+
+    <section class="charts-layout">
+      <div class="panel-card">
+        <div class="panel-title">
+          <span>日線大盤與三項市場廣度（可拖曳縮放、雙擊還原）</span>
+          <div class="sig-legend">
+            <span><i class="sig-dot c-dg"></i>深綠:共振多</span>
+            <span><i class="sig-dot c-lg"></i>淺綠:多頭警戒</span>
+            <span><i class="sig-dot c-yl"></i>黃:轉折</span>
+            <span><i class="sig-dot c-lr"></i>淺紅:空頭止跌</span>
+            <span><i class="sig-dot c-dr"></i>深紅:共振空</span>
+          </div>
+        </div>
+        <div id="main-chart"></div>
+      </div>
+      <div class="panel-card">
+        <div class="panel-title">
+          <span>中長期週線趨勢（13週 &amp; 40週變色均線）</span>
+          <span class="panel-hint">綠線 = 向上多頭 ｜ 紅線 = 向下轉弱</span>
+        </div>
+        <div id="weekly-chart"></div>
+      </div>
+    </section>
+
+    <section class="guide-section">
+      <h2>指標與參數說明（怎麼看懂這張圖？）</h2>
+      <div class="guide-grid">
+        <div class="guide-item">
+          <h3>1. 五色疊加背景（大盤 10/20MA ＋ 台股廣度）</h3>
+          <p>
+            <b style="color:#22c55e;">深綠（共振多頭）</b>：收盤站上 10/20MA 且 Net &gt; 0，最順風。<br/>
+            <b style="color:#86efac;">淺綠（偏多警戒）</b>：站上 10/20MA 但 Net &le; 0（權值撐盤背離），收緊停損。<br/>
+            <b style="color:#facc15;">黃色（多空轉折）</b>：收盤介於 10MA 與 20MA 之間，觀察方向。<br/>
+            <b style="color:#fca5a5;">淺紅（空頭止跌）</b>：在 10/20MA 下方但 Net &ge; 0，賣壓暫歇別追空。<br/>
+            <b style="color:#ef4444;">深紅（共振空頭）</b>：跌破 10/20MA 且 Net &lt; 0，空手觀望。
+          </p>
+        </div>
+        <div class="guide-item">
+          <h3>2. Net Highs / Lows（創高減創低）</h3>
+          <p>計算上市台股中，當日創下「近 N 日新高」減去「近 N 日新低」的家數差（上方可切 20 / 60 / 120 / 200 日，預設 60 日約一季）。正值擴大代表多頭擴散；大幅負值後快速收斂翻正，常是跌深反彈或築底轉折。</p>
+        </div>
+        <div class="guide-item">
+          <h3>3. 站上均線比例（台股版 MMTH）</h3>
+          <p>全體上市股中，收盤價站上 200 日線（年線，上方可改看 20 / 60 日線）的比例。<b>50% 紅虛線</b>為多空分水嶺：50% 以上偏多、低於 <b>20%</b> 常代表極度超賣、高於 <b>80%</b> 則留意短線過熱。</p>
+        </div>
+        <div class="guide-item">
+          <h3>4. 漲跌家數比（台股版 ADRN）</h3>
+          <p>當日「上漲家數 ÷ 下跌家數」。<b>1.0 灰虛線</b>為平衡線，大於 1 代表漲多於跌、小於 1 代表跌多於漲。為避免單日極端值壓縮圖形，視覺高度上限截斷在 10，滑鼠移上去可看真實數值與漲跌家數。</p>
+        </div>
+        <div class="guide-item">
+          <h3>5. 右側：13 週 &amp; 40 週變色均線</h3>
+          <p>對應中長期趨勢（約季線與年線等級），隱藏雜訊只看均線斜率：<span class="pos">綠線向上</span>＝中長期多頭；<span class="neg">紅線向下</span>＝轉弱修正。當 13 週線翻紅向下逼近 40 週線時，日線反彈宜先保守看待。</p>
+        </div>
+        <div class="guide-item">
+          <h3>6. 操作提示</h3>
+          <p>預設顯示<b>近 6 個月（120 交易日）</b>以保持畫面清晰，右上角可隨時切回近 3 個月或近 1 年。在圖表上直接<b>左鍵拖曳</b>可放大局部區間，<b>連點兩下</b>還原視角。</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span id="footer-info"></span>
+      <span>GitHub Pages Static Preview · Generated by build_breadth_web.py</span>
+    </footer>
+  </div>
+
+  <script>
+    const DATA = __PAYLOAD_JSON__;
+
+    document.getElementById("page-title").textContent = DATA.title;
+    document.getElementById("page-subtitle").textContent =
+      `${DATA.subtitle} ｜ 區間：${DATA.start_date} ～ ${DATA.latest_date}（最新統計 ${DATA.latest_stock_count} 檔）`;
+    document.getElementById("footer-info").textContent =
+      `最新交易日：${DATA.latest_date} ｜ 統計家數：${DATA.latest_stock_count} 檔`;
+
+    function lastValid(arr) {
+      for (let i = arr.length - 1; i >= 0; i--) {
+        if (arr[i] !== null && arr[i] !== undefined) return { val: arr[i], idx: i };
+      }
+      return { val: null, idx: -1 };
+    }
+
+    function prevValid(arr, beforeIdx) {
+      for (let i = beforeIdx - 1; i >= 0; i--) {
+        if (arr[i] !== null && arr[i] !== undefined) return arr[i];
+      }
+      return null;
+    }
+
+    function sliceTail(arr, n) {
+      if (!arr) return [];
+      return arr.slice(Math.max(0, arr.length - n));
+    }
+
+    // 2026-12-21 Gemini CLI: Next calendar day string so the final bar's color band has visible width
+    function nextDayStr(dateStr) {
+      const d = new Date(dateStr + "T00:00:00Z");
+      d.setUTCDate(d.getUTCDate() + 1);
+      return d.toISOString().slice(0, 10);
+    }
+
+    // 2026-12-21 Gemini CLI: 5-level composite signal combining Price vs 10/20MA and Net Highs/Lows
+    function classifyCompositeSignal(close, ma10, ma20, net) {
+      if (close !== null && ma10 !== null && ma20 !== null) {
+        if (close > ma10 && close > ma20) {
+          if (net !== null && net > 0) {
+            return { key: "dg", label: "深綠 · 共振多頭", color: "#22c55e", fill: "rgba(22, 163, 74, 0.34)", note: "站上 10/20MA 且廣度偏多，順風做多" };
+          }
+          return { key: "lg", label: "淺綠 · 偏多警戒", color: "#86efac", fill: "rgba(134, 239, 172, 0.16)", note: "站上 10/20MA 但廣度轉弱，慎防背離" };
+        }
+        if (close < ma10 && close < ma20) {
+          if (net !== null && net < 0) {
+            return { key: "dr", label: "深紅 · 共振空頭", color: "#ef4444", fill: "rgba(220, 38, 38, 0.34)", note: "跌破 10/20MA 且廣度偏空，保守觀望" };
+          }
+          return { key: "lr", label: "淺紅 · 空頭止跌", color: "#fca5a5", fill: "rgba(252, 165, 165, 0.17)", note: "仍在 10/20MA 下方但賣壓收斂，別追空" };
+        }
+        return { key: "yl", label: "黃燈 · 多空轉折", color: "#facc15", fill: "rgba(234, 179, 8, 0.26)", note: "收盤介於 10MA 與 20MA 之間，觀察確認" };
+      }
+      if (net !== null) {
+        return net >= 0
+          ? { key: "dg", label: "深綠 · 廣度偏多", color: "#22c55e", fill: "rgba(22, 163, 74, 0.25)", note: "離線模式：僅依 Net Highs/Lows" }
+          : { key: "dr", label: "深紅 · 廣度偏空", color: "#ef4444", fill: "rgba(220, 38, 38, 0.25)", note: "離線模式：僅依 Net Highs/Lows" };
+      }
+      return null;
+    }
+
+    function buildColoredLineTraces(dates, values, namePrefix, lineWidth) {
+      // Split into rising (green) and falling (red) segments like TradingView Colored MA
+      const upX = [], upY = [], dnX = [], dnY = [];
+      for (let i = 1; i < values.length; i++) {
+        const y0 = values[i - 1], y1 = values[i];
+        if (y0 === null || y1 === null) continue;
+        if (y1 >= y0) {
+          upX.push(dates[i - 1], dates[i], null);
+          upY.push(y0, y1, null);
+        } else {
+          dnX.push(dates[i - 1], dates[i], null);
+          dnY.push(y0, y1, null);
+        }
+      }
+      return [
+        {
+          x: upX, y: upY, type: "scatter", mode: "lines",
+          name: `${namePrefix} (向上)`,
+          line: { color: "#22c55e", width: lineWidth },
+          hovertemplate: `%{x}<br>${namePrefix}: %{y:,.2f}<extra></extra>`
+        },
+        {
+          x: dnX, y: dnY, type: "scatter", mode: "lines",
+          name: `${namePrefix} (向下)`,
+          line: { color: "#ef4444", width: lineWidth },
+          hovertemplate: `%{x}<br>${namePrefix}: %{y:,.2f}<extra></extra>`
+        }
+      ];
+    }
+
+    function renderWeeklyTrend() {
+      const el = document.getElementById("weekly-chart");
+      const wt = DATA.weekly_trend;
+      if (!wt) {
+        el.innerHTML = '<div style="padding:24px;color:#94a3b8;">目前離線或無週線指數資料，連網重跑腳本後將自動顯示 13週 / 40週變色均線。</div>';
+        return;
+      }
+      const traces = [
+        ...buildColoredLineTraces(wt.dates, wt.ma13, "13週均線", 3.2),
+        ...buildColoredLineTraces(wt.dates, wt.ma40, "40週均線", 3.2),
+      ];
+      const last13 = lastValid(wt.ma13).val;
+      const last40 = lastValid(wt.ma40).val;
+      const layout = {
+        paper_bgcolor: "rgba(0,0,0,0)",
+        plot_bgcolor: "#0f172a",
+        font: { color: "#e2e8f0", size: 13 },
+        margin: { l: 64, r: 22, t: 48, b: 44 },
+        title: {
+          text: `13W: ${last13 ? last13.toLocaleString() : "-"} ｜ 40W: ${last40 ? last40.toLocaleString() : "-"}`,
+          font: { size: 15, color: "#cbd5e1" },
+          x: 0.02
+        },
+        xaxis: { gridcolor: "#1e293b", tickformat: "%Y-%m", hoverformat: "%Y-%m-%d" },
+        yaxis: { gridcolor: "#1e293b", side: "right", tickformat: ",.0f" },
+        legend: { orientation: "h", y: -0.08, x: 0, font: { size: 12 } },
+        hovermode: "x unified"
+      };
+      Plotly.newPlot(el, traces, layout, { responsive: true, displaylogo: false });
+    }
+
+    function renderMain() {
+      const hlWin = document.getElementById("hl-select").value;
+      const maWin = document.getElementById("ma-select").value;
+      const days = parseInt(document.getElementById("range-select").value, 10);
+
+      const dates = sliceTail(DATA.dates, days);
+      const hl = DATA.hl[hlWin];
+      const highs = sliceTail(hl.highs, days);
+      const lows = sliceTail(hl.lows, days);
+      const net = sliceTail(hl.net, days);
+      const pctMa = sliceTail(DATA.ma[maWin], days);
+      const adRatio = sliceTail(DATA.ad_ratio, days);
+      const adv = sliceTail(DATA.advances, days);
+      const dec = sliceTail(DATA.declines, days);
+
+      // Update KPI Cards
+      if (DATA.index) {
+        const idxCloseAll = DATA.index.close;
+        const lv = lastValid(idxCloseAll);
+        const pv = prevValid(idxCloseAll, lv.idx);
+        document.getElementById("kpi-idx-label").textContent = `大盤收盤 (${DATA.index.ticker})`;
+        document.getElementById("kpi-idx-val").textContent = lv.val !== null ? lv.val.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "-";
+        if (lv.val !== null && pv !== null) {
+          const diff = lv.val - pv;
+          const pct = (diff / pv) * 100;
+          const cls = diff >= 0 ? "pos" : "neg";
+          document.getElementById("kpi-idx-sub").innerHTML =
+            `<span class="${cls}">${diff >= 0 ? "+" : ""}${diff.toFixed(2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</span> · ${DATA.latest_date}`;
+        }
+      } else {
+        document.getElementById("kpi-idx-val").textContent = `${DATA.latest_stock_count} 檔`;
+        document.getElementById("kpi-idx-sub").textContent = "離線模式（未抓大盤指數）";
+      }
+
+      const lNet = lastValid(net);
+      const lHigh = lNet.idx >= 0 ? highs[lNet.idx] : null;
+      const lLow = lNet.idx >= 0 ? lows[lNet.idx] : null;
+      document.getElementById("kpi-nhnl-label").textContent = `Net Highs/Lows (${hlWin}日)`;
+      const nhnlEl = document.getElementById("kpi-nhnl-val");
+      nhnlEl.textContent = lNet.val !== null ? `${lNet.val > 0 ? "+" : ""}${Math.round(lNet.val)}` : "-";
+      nhnlEl.className = "kpi-value " + (lNet.val >= 0 ? "pos" : "neg");
+      document.getElementById("kpi-nhnl-sub").textContent =
+        lHigh !== null ? `創高 ${Math.round(lHigh)} 檔 ／ 創低 ${Math.round(lLow)} 檔` : "-";
+
+      const lMa = lastValid(pctMa);
+      document.getElementById("kpi-ma-label").textContent = `站上 ${maWin} 日線比例`;
+      const maEl = document.getElementById("kpi-ma-val");
+      maEl.textContent = lMa.val !== null ? `${lMa.val.toFixed(2)}%` : "-";
+      maEl.className = "kpi-value " + (lMa.val >= 50 ? "pos" : "neg");
+
+      const lAd = lastValid(adRatio);
+      const adEl = document.getElementById("kpi-ad-val");
+      adEl.textContent = lAd.val !== null ? lAd.val.toFixed(2) : "-";
+      adEl.className = "kpi-value " + (lAd.val >= 1.0 ? "pos" : "neg");
+      document.getElementById("kpi-ad-sub").textContent =
+        lAd.idx >= 0 ? `上漲 ${Math.round(adv[lAd.idx])} 檔 ／ 下跌 ${Math.round(dec[lAd.idx])} 檔` : "-";
+
+      // Build 5-color composite background for Panel 1, and pure breadth background for Panel 2
+      const idxClose = DATA.index ? sliceTail(DATA.index.close, days) : [];
+      const idxMa10 = DATA.index ? sliceTail(DATA.index.ma10, days) : [];
+      const idxMa20 = DATA.index ? sliceTail(DATA.index.ma20, days) : [];
+
+      const shapes = [];
+      let latestSig = null;
+      for (let i = 0; i < dates.length; i++) {
+        const x0 = dates[i];
+        const x1 = i + 1 < dates.length ? dates[i + 1] : nextDayStr(dates[i]);
+        const sig = classifyCompositeSignal(
+          DATA.index ? idxClose[i] : null,
+          DATA.index ? idxMa10[i] : null,
+          DATA.index ? idxMa20[i] : null,
+          net[i]
+        );
+        if (sig) {
+          latestSig = sig;
+          shapes.push({ type: "rect", xref: "x", yref: "y domain", x0, x1, y0: 0, y1: 1, fillcolor: sig.fill, line: { width: 0 }, layer: "below" });
+        }
+        if (net[i] !== null) {
+          const breadthFill = net[i] >= 0 ? "rgba(34, 197, 94, 0.12)" : "rgba(239, 68, 68, 0.12)";
+          shapes.push({ type: "rect", xref: "x", yref: "y2 domain", x0, x1, y0: 0, y1: 1, fillcolor: breadthFill, line: { width: 0 }, layer: "below" });
+        }
+      }
+
+      // Update Today's 5-Color Composite Signal KPI Card
+      const sigValEl = document.getElementById("kpi-sig-val");
+      const sigSubEl = document.getElementById("kpi-sig-sub");
+      if (latestSig) {
+        sigValEl.textContent = latestSig.label;
+        sigValEl.style.color = latestSig.color;
+        sigSubEl.textContent = latestSig.note;
+      }
+
+      // 50% line on MMTH (y3) and 1.0 line on ADRN (y4)
+      shapes.push({ type: "line", xref: "x domain", yref: "y3", x0: 0, x1: 1, y0: 50, y1: 50, line: { color: "#ef4444", width: 1.5, dash: "dash" } });
+      shapes.push({ type: "line", xref: "x domain", yref: "y4", x0: 0, x1: 1, y0: 1, y1: 1, line: { color: "#94a3b8", width: 1.2, dash: "dash" } });
+
+      const traces = [];
+      if (DATA.index) {
+        traces.push(
+          { x: dates, y: idxClose, name: `${DATA.index.ticker} 收盤`, type: "scatter", mode: "lines", line: { color: "#f8fafc", width: 2.2 }, hovertemplate: `${DATA.index.ticker} 收盤: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" },
+          { x: dates, y: idxMa10, name: "10MA", type: "scatter", mode: "lines", line: { color: "#f59e0b", width: 1.5 }, hovertemplate: `10MA: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" },
+          { x: dates, y: idxMa20, name: "20MA", type: "scatter", mode: "lines", line: { color: "#38bdf8", width: 1.5 }, hovertemplate: `20MA: %{y:,.2f}<extra></extra>`, xaxis: "x", yaxis: "y" }
+        );
+      } else {
+        traces.push({ x: dates, y: sliceTail(DATA.stock_count, days), name: "統計家數", type: "scatter", mode: "lines", line: { color: "#f8fafc", width: 2 }, xaxis: "x", yaxis: "y" });
+      }
+
+      // Panel 2: Net Highs / Lows
+      const barColors = net.map(v => (v !== null && v >= 0 ? "#22c55e" : "#ef4444"));
+      const nhnlCustom = dates.map((_, i) => [highs[i], lows[i]]);
+      traces.push({
+        x: dates, y: net, name: `Net H/L (${hlWin}日)`,
+        type: "bar", marker: { color: barColors },
+        customdata: nhnlCustom,
+        hovertemplate: `Net: %{y:+.0f} (高 %{customdata[0]:.0f} / 低 %{customdata[1]:.0f})<extra></extra>`,
+        xaxis: "x", yaxis: "y2"
+      });
+
+      // Panel 3: % Above MA
+      traces.push({
+        x: dates, y: pctMa, name: `站上 ${maWin}MA (%)`,
+        type: "scatter", mode: "lines", line: { color: "#e2e8f0", width: 2, shape: "hv" },
+        hovertemplate: `站上 ${maWin}MA: %{y:.2f}%<extra></extra>`,
+        xaxis: "x", yaxis: "y3"
+      });
+
+      // Panel 4: Advance / Decline Ratio (visual cap at 10 for readability, true value in hover)
+      const adClipped = adRatio.map(v => (v !== null ? Math.min(v, 10.0) : null));
+      const adCustom = dates.map((_, i) => [adRatio[i], adv[i], dec[i]]);
+      traces.push({
+        x: dates, y: adClipped, name: "漲跌比 (ADRN)",
+        type: "scatter", mode: "lines", line: { color: "#f59e0b", width: 2 },
+        customdata: adCustom,
+        hovertemplate: `漲跌比: %{customdata[0]:.2f} (漲 %{customdata[1]:.0f} / 跌 %{customdata[2]:.0f})<extra></extra>`,
+        xaxis: "x", yaxis: "y4"
+      });
+
+      const layout = {
+        paper_bgcolor: "rgba(0,0,0,0)",
+        plot_bgcolor: "#0f172a",
+        font: { color: "#e2e8f0", size: 13 },
+        margin: { l: 58, r: 66, t: 24, b: 44 },
+        hovermode: "x unified",
+        showlegend: true,
+        legend: { orientation: "h", y: 1.03, x: 0, font: { size: 13 } },
+        shapes,
+        xaxis: {
+          domain: [0, 1],
+          anchor: "y4",
+          gridcolor: "#1e293b",
+          tickformat: "%Y-%m",
+          hoverformat: "%Y-%m-%d",  // 2026-12-21 Gemini CLI: Show exact YYYY-MM-DD date on hover
+          showspikes: true,
+          spikemode: "across",
+          spikesnap: "cursor",
+          spikecolor: "#64748b",
+          spikethickness: 1
+        },
+        yaxis:  { domain: [0.60, 0.98], side: "right", gridcolor: "#1e293b", title: { text: "大盤指數", font: { size: 13 } }, tickformat: ",.0f" },
+        yaxis2: { domain: [0.40, 0.56], side: "right", gridcolor: "#1e293b", title: { text: "Net H/L", font: { size: 13 } } },
+        yaxis3: { domain: [0.20, 0.36], side: "right", gridcolor: "#1e293b", range: [0, 100], title: { text: `>${maWin}MA %`, font: { size: 13 } } },
+        yaxis4: { domain: [0.00, 0.16], side: "right", gridcolor: "#1e293b", title: { text: "漲跌比", font: { size: 13 } } },
+      };
+
+      Plotly.newPlot("main-chart", traces, layout, { responsive: true, displaylogo: false });
+    }
+
+    document.getElementById("hl-select").addEventListener("change", renderMain);
+    document.getElementById("ma-select").addEventListener("change", renderMain);
+    document.getElementById("range-select").addEventListener("change", renderMain);
+
+    renderMain();
+    renderWeeklyTrend();
+  </script>
+</body>
+</html>
+"""
+
+
+def main():
+    # 2026-12-21 Gemini CLI: macOS Silicon optimization — force process to E-Cores
+    if sys.platform == "darwin":
+        os.system(f"taskpolicy -b -p {os.getpid()}")
+
+    parser = argparse.ArgumentParser(description="Build static HTML preview for Market Breadth Dashboard.")
+    parser.add_argument("--market", default="TW", choices=list(MARKET_META.keys()), help="Target market key")
+    parser.add_argument(
+        "--db",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_data.db"),
+        help="Path to stock_data.db",
+    )
+    parser.add_argument(
+        "--out",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "index.html"),
+        help="Output HTML file path",
+    )
+    parser.add_argument("--days", type=int, default=250, help="Max trading days to embed (default 250 = ~1 year)")
+    args = parser.parse_args()
+
+    payload = build_payload(args.db, args.market, display_days=args.days)
+    html = HTML_TEMPLATE.replace("__PAGE_TITLE__", payload["title"]).replace(
+        "__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False)
+    )
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write(html)
+
+    print(
+        f"Generated {args.out} ({os.path.getsize(args.out):,} bytes) | "
+        f"Market={payload['market']} | Range={payload['start_date']}..{payload['latest_date']} | "
+        f"Stocks={payload['latest_stock_count']} | Index={'OK' if payload['index'] else 'OFFLINE'} | "
+        f"Weekly={'OK' if payload['weekly_trend'] else 'OFFLINE'}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
