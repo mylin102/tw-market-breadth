@@ -3,8 +3,9 @@ name: Update Taiwan Market Breadth
 
 on:
   schedule:
-    # 07:30 UTC = 15:30 Taipei (UTC+8), Monday through Friday
+    # 2026-12-21 Gemini CLI: Primary at 15:30 Taipei (07:30 UTC), backup retry at 17:00 Taipei (09:00 UTC)
     - cron: '30 7 * * 1-5'
+    - cron: '0 9 * * 1-5'
   workflow_dispatch:
 
 permissions:
