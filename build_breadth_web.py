@@ -89,6 +89,22 @@ def _supplement_twii_from_twse(index_df):
                     vol_scale = yf_v / tw_v
                     break
 
+        # 2026-12-22 Gemini CLI: Patch existing Yahoo rows whose Volume is 0/NaN (common right after TWSE close)
+        patched_vol = 0
+        if index_df is not None and not index_df.empty and "Volume" in index_df.columns:
+            index_df = index_df.copy()
+            for dt, tw_v in vol_map.items():
+                if dt in index_df.index and tw_v > 0:
+                    cur_v = index_df.loc[dt, "Volume"]
+                    if pd.isna(cur_v) or float(cur_v) <= 0:
+                        index_df.loc[dt, "Volume"] = int(round(tw_v * vol_scale))
+                        patched_vol += 1
+            if patched_vol > 0:
+                print(
+                    f"Patched {patched_vol} zero-volume ^TWII bar(s) from TWSE FMTQIK API.",
+                    flush=True,
+                )
+
         extra_rows = []
         existing = set(index_df.index) if index_df is not None and not index_df.empty else set()
         for row in ohlc_resp.get("data", []) or []:
@@ -118,6 +134,7 @@ def _supplement_twii_from_twse(index_df):
                 flush=True,
             )
             return combined
+        return index_df
     except Exception as e:
         print(f"Warning: TWSE official ^TWII supplement failed: {e}", flush=True)
     return index_df
