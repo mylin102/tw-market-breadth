@@ -171,6 +171,106 @@ def download_all_to_db(tickers, db_path, lookback_days=660, batch_size=100, max_
     print(f"Downloaded total {total_rows:,} rows into {db_path}", flush=True)
 
 
+def _parse_twse_num(val):
+    """Parse TWSE numeric string (e.g. '1,234.50' or '--') into float or None."""
+    if val is None:
+        return None
+    s = str(val).strip().replace(",", "")
+    if not s or s in ("--", "---", "X"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def supplement_tw_latest_from_twse(tickers, db_path):
+    """
+    2026-12-22 Gemini CLI: Supplement the latest post-market TWSE trading day
+    via a single HTTP request to TWSE MI_INDEX (ALLBUT0999), so Taiwan market
+    breadth is available immediately after 15:00 Taipei without waiting for
+    Yahoo Finance's delayed overnight sync.
+    """
+    try:
+        import requests
+
+        resp = requests.get(
+            "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?response=json&type=ALLBUT0999",
+            timeout=15,
+        ).json()
+        if resp.get("stat") != "OK":
+            print(f"[TW] TWSE MI_INDEX stat={resp.get('stat')}, skipping supplement.", flush=True)
+            return
+
+        date_raw = str(resp.get("date", "")).strip()
+        if len(date_raw) != 8 or not date_raw.isdigit():
+            print(f"[TW] Unexpected TWSE MI_INDEX date='{date_raw}', skipping supplement.", flush=True)
+            return
+        date_iso = f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:8]}"
+
+        target_table = None
+        for tbl in resp.get("tables", []) or []:
+            fields = tbl.get("fields", []) or []
+            if "證券代號" in fields and "收盤價" in fields:
+                target_table = tbl
+                break
+
+        if not target_table:
+            print("[TW] Could not locate stock price table in TWSE MI_INDEX response.", flush=True)
+            return
+
+        fields = target_table["fields"]
+        idx_code = fields.index("證券代號")
+        idx_vol = fields.index("成交股數") if "成交股數" in fields else None
+        idx_open = fields.index("開盤價") if "開盤價" in fields else None
+        idx_high = fields.index("最高價") if "最高價" in fields else None
+        idx_low = fields.index("最低價") if "最低價" in fields else None
+        idx_close = fields.index("收盤價")
+
+        valid_tickers = set(tickers)
+        rows = []
+        for row in target_table.get("data", []) or []:
+            code = str(row[idx_code]).strip()
+            ticker = f"{code}.TW"
+            if ticker not in valid_tickers:
+                continue
+            close_p = _parse_twse_num(row[idx_close])
+            if close_p is None or close_p <= 0:
+                continue
+            open_p = _parse_twse_num(row[idx_open]) if idx_open is not None else close_p
+            high_p = _parse_twse_num(row[idx_high]) if idx_high is not None else close_p
+            low_p = _parse_twse_num(row[idx_low]) if idx_low is not None else close_p
+            vol_v = _parse_twse_num(row[idx_vol]) if idx_vol is not None else 0.0
+            rows.append(
+                (
+                    ticker,
+                    date_iso,
+                    open_p if open_p is not None else close_p,
+                    high_p if high_p is not None else close_p,
+                    low_p if low_p is not None else close_p,
+                    close_p,
+                    int(vol_v) if vol_v is not None else 0,
+                    0.0,
+                    0.0,
+                )
+            )
+
+        if rows:
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    '''
+                    INSERT OR REPLACE INTO stock_history
+                    (ticker, date, Open, High, Low, Close, Volume, Dividends, "Stock Splits")
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''',
+                    rows,
+                )
+                conn.commit()
+            print(f"[TW] Supplemented {len(rows)} constituent rows for {date_iso} from TWSE MI_INDEX.", flush=True)
+    except Exception as e:
+        print(f"[TW] Warning: TWSE MI_INDEX daily supplement failed: {e}", flush=True)
+
+
 def validate_payload(payload, min_stocks):
     """
     2026-12-21 Gemini CLI: Fail-loud quality gate so incomplete Yahoo syncs
@@ -211,6 +311,8 @@ def build_single_market(repo_root, market):
     print(f"[{market}] Loaded {len(tickers)} tickers from {csv_path}", flush=True)
     init_temp_db(temp_db)
     download_all_to_db(tickers, temp_db)
+    if market == "TW":
+        supplement_tw_latest_from_twse(tickers, temp_db)
 
     payload = build_payload(temp_db, market=market, display_days=250)
     validate_payload(payload, min_stocks=cfg["min_stocks"])
