@@ -47,21 +47,102 @@ def _clean_series(series):
     return out
 
 
+def _parse_roc_date(roc_str):
+    """Convert TWSE ROC date string (e.g. '115/12/21') to pandas.Timestamp."""
+    parts = str(roc_str).strip().split("/")
+    if len(parts) != 3:
+        return None
+    year = int(parts[0]) + 1911
+    return pd.Timestamp(year=year, month=int(parts[1]), day=int(parts[2]))
+
+
+def _supplement_twii_from_twse(index_df):
+    """
+    2026-12-22 Gemini CLI: Yahoo Finance ^TWII frequently lags TWSE by 1+ trading days.
+    Supplement missing recent OHLCV rows from TWSE official MI_5MINS_HIST + FMTQIK APIs,
+    scaling volume against the latest overlapping day so FTD/DD volume comparisons stay exact.
+    """
+    try:
+        import requests
+
+        ohlc_resp = requests.get(
+            "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?response=json", timeout=10
+        ).json()
+        vol_resp = requests.get(
+            "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json", timeout=10
+        ).json()
+
+        vol_map = {}
+        for row in vol_resp.get("data", []) or []:
+            dt = _parse_roc_date(row[0])
+            if dt is not None:
+                vol_map[dt] = float(str(row[1]).replace(",", ""))
+
+        # Compute volume scale factor on latest overlapping trading day between Yahoo and TWSE
+        vol_scale = 1.0
+        if index_df is not None and not index_df.empty and "Volume" in index_df.columns:
+            overlap = sorted(set(index_df.index) & set(vol_map.keys()))
+            for dt in reversed(overlap):
+                yf_v = float(index_df.loc[dt, "Volume"])
+                tw_v = vol_map[dt]
+                if yf_v > 0 and tw_v > 0:
+                    vol_scale = yf_v / tw_v
+                    break
+
+        extra_rows = []
+        existing = set(index_df.index) if index_df is not None and not index_df.empty else set()
+        for row in ohlc_resp.get("data", []) or []:
+            dt = _parse_roc_date(row[0])
+            if dt is None or dt in existing:
+                continue
+            extra_rows.append(
+                {
+                    "Date": dt,
+                    "Open": float(str(row[1]).replace(",", "")),
+                    "High": float(str(row[2]).replace(",", "")),
+                    "Low": float(str(row[3]).replace(",", "")),
+                    "Close": float(str(row[4]).replace(",", "")),
+                    "Volume": int(round(vol_map.get(dt, 0.0) * vol_scale)),
+                }
+            )
+
+        if extra_rows:
+            add_df = pd.DataFrame(extra_rows).set_index("Date")
+            if index_df is None or index_df.empty:
+                return add_df.sort_index()
+            combined = pd.concat([index_df, add_df], axis=0)
+            combined = combined[~combined.index.duplicated(keep="first")].sort_index()
+            print(
+                f"Supplemented {len(extra_rows)} missing ^TWII bar(s) from TWSE official API "
+                f"(latest={combined.index.max().strftime('%Y-%m-%d')})",
+                flush=True,
+            )
+            return combined
+    except Exception as e:
+        print(f"Warning: TWSE official ^TWII supplement failed: {e}", flush=True)
+    return index_df
+
+
 def fetch_index_history(index_ticker, period="3y"):
     """
     2026-12-21 Gemini CLI: Fetch benchmark index history via yfinance.
+    2026-12-22 Gemini CLI: Auto-supplement ^TWII from TWSE official API when Yahoo lags.
     Returns empty DataFrame gracefully if offline.
     """
+    df = pd.DataFrame()
     try:
         import yfinance as yf
 
-        df = yf.Ticker(index_ticker).history(period=period)
-        if df is not None and not df.empty:
-            df.index = pd.to_datetime(df.index).tz_localize(None)
-            return df
+        fetched = yf.Ticker(index_ticker).history(period=period)
+        if fetched is not None and not fetched.empty:
+            fetched.index = pd.to_datetime(fetched.index).tz_localize(None)
+            df = fetched
     except Exception as e:
         print(f"Warning: could not fetch index {index_ticker}: {e}", flush=True)
-    return pd.DataFrame()
+
+    if index_ticker == "^TWII":
+        df = _supplement_twii_from_twse(df)
+    return df
 
 
 def compute_weekly_trend(index_df):
@@ -136,10 +217,11 @@ def build_payload(db_path, market, display_days=250):
     idx_payload = None
     ftd_dd_payload = None
     if not index_df.empty and "Close" in index_df.columns:
-        # 2026-12-21 Gemini CLI: Forward-fill reindexed MAs alongside Close to avoid single-day Yahoo index gaps
-        idx_close = index_df["Close"].reindex(view_index).ffill()
-        idx_ma10 = index_df["Close"].rolling(10).mean().reindex(view_index).ffill()
-        idx_ma20 = index_df["Close"].rolling(20).mean().reindex(view_index).ffill()
+        # 2026-12-22 Gemini CLI: Only forward-fill interior gaps up to index_df's true latest date; never fabricate future closes
+        max_idx_date = index_df.index.max()
+        idx_close = index_df["Close"].reindex(view_index).ffill().where(view_index <= max_idx_date)
+        idx_ma10 = index_df["Close"].rolling(10).mean().reindex(view_index).ffill().where(view_index <= max_idx_date)
+        idx_ma20 = index_df["Close"].rolling(20).mean().reindex(view_index).ffill().where(view_index <= max_idx_date)
         idx_payload = {
             "ticker": meta["index_ticker"],
             "close": _clean_series(idx_close),
