@@ -33,6 +33,13 @@ MARKET_META = {
         "title": "NASDAQ 100 市場廣度儀表板",
         "subtitle": "NASDAQ 100 Index (^NDX)",
     },
+    "SOX": {
+        "index_ticker": "^SOX",
+        # Yahoo 的 ^SOX 沒有成交量，出貨日/FTD 改用追蹤同一指數的 SOXQ 成交量
+        "volume_ticker": "SOXQ",
+        "title": "費城半導體市場廣度儀表板",
+        "subtitle": "PHLX Semiconductor Index (^SOX) · FTD/DD 量能以 SOXQ ETF 成交量代理",
+    },
 }
 
 
@@ -162,6 +169,27 @@ def fetch_index_history(index_ticker, period="3y"):
     return df
 
 
+# 代理量能至少要涵蓋最近這麼多個指數交易日（頁面顯示 250 日，外加 FTD/DD 回看）
+PROXY_VOLUME_LOOKBACK = 300
+
+
+def apply_proxy_volume(index_df, volume_df):
+    """把代理商品的成交量對齊到指數日期；量能不足時回傳 None，不可用 0 冒充。
+
+    每一個最近的指數交易日（含最新一日）都必須有正的成交量。
+    """
+    if volume_df is None or volume_df.empty or "Volume" not in volume_df.columns:
+        return None
+    volume = volume_df["Volume"].reindex(index_df.index)
+    recent = volume.tail(PROXY_VOLUME_LOOKBACK)
+    if len(recent) < PROXY_VOLUME_LOOKBACK or recent.isna().any() or (recent <= 0).any():
+        return None
+    out = index_df.copy()
+    # 回看範圍以外的缺值補 0，compute_ftd_dd 對沒有量的日子不判定放量
+    out["Volume"] = volume.fillna(0)
+    return out
+
+
 def compute_weekly_trend(index_df):
     """
     2026-12-21 Gemini CLI: Compute 13-week and 40-week SMA (matching the right panel
@@ -230,6 +258,21 @@ def build_payload(db_path, market, display_days=250):
 
     sub_base = base_df.reindex(view_index)
     index_df = fetch_index_history(meta["index_ticker"], period="3y")
+    volume_proxy = meta.get("volume_ticker")
+    volume_ok = True
+    if volume_proxy and not index_df.empty:
+        proxy_df = fetch_index_history(volume_proxy, period="3y")
+        with_volume = apply_proxy_volume(index_df, proxy_df)
+        volume_ok = with_volume is not None
+        if volume_ok:
+            index_df = with_volume
+        else:
+            proxy_last = proxy_df.index.max().date() if not proxy_df.empty else None
+            print(
+                f"Warning: [{market}] {volume_proxy} volume unavailable; FTD/DD not computed "
+                f"(index to {index_df.index.max().date()}, proxy to {proxy_last}).",
+                flush=True,
+            )
 
     idx_payload = None
     ftd_dd_payload = None
@@ -247,7 +290,7 @@ def build_payload(db_path, market, display_days=250):
         }
 
         # 2026-12-21 Gemini CLI: Compute IBD FTD & Distribution Days on full index history, then align to view
-        ftd_dd_df = compute_ftd_dd(index_df)
+        ftd_dd_df = compute_ftd_dd(index_df) if volume_ok else pd.DataFrame()
         if not ftd_dd_df.empty:
             aligned_fd = ftd_dd_df.reindex(view_index)
             ftd_dates = [d.strftime("%Y-%m-%d") for d, flag in aligned_fd["is_ftd"].items() if flag is True]
@@ -288,6 +331,7 @@ def build_payload(db_path, market, display_days=250):
         "ma": ma_data,
         "index": idx_payload,
         "ftd_dd": ftd_dd_payload,
+        "volume_proxy": volume_proxy,
         "weekly_trend": weekly_trend,
     }
 
@@ -488,6 +532,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <a class="market-tab" data-market="TW" href="index.html">台股 TWSE (^TWII)</a>
       <a class="market-tab" data-market="SP500" href="sp500.html">S&amp;P 500 (^GSPC)</a>
       <a class="market-tab" data-market="NASDAQ" href="nasdaq.html">NASDAQ 100 (^NDX)</a>
+      <a class="market-tab" data-market="SOX" href="sox.html">費城半導體 (^SOX)</a>
     </nav>
     <header>
       <div>
@@ -619,6 +664,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="guide-item">
           <h3>6. FTD（確認反彈）、FTD 失敗與 DD（出貨日）</h3>
           <p>
+            費城半導體頁的「量增」以 SOXQ ETF 成交量代理，並非指數成分股總量，不等同標準的 SOX 量價訊號。<br/>
             <b style="color:#22c55e;">▲ FTD</b>：回檔後反彈第 4～15 天，漲幅 &ge; +1.25% 且量增。<br/>
             <b style="color:#f97316;">✕ FTD 失敗</b>：FTD 觸發後 25 交易日內（尚未續漲 +5% 前）收盤跌破該 FTD 當日低點。<br/>
             <b style="color:#ef4444;">▼ 普通 DD</b>（累積 1～4 天）與 <b style="color:#e879f9;">◆ 危險 DD（5DD+）</b>：跌幅 &le; -0.2% 且量增；最下方第 5 層副圖同步追蹤每日「25日活躍 DD 天數」（黃線 3 天警戒、紅線 5 天空頭危險區）。
@@ -855,6 +901,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("kpi-ad-sub").textContent =
         lAd.idx >= 0 ? `上漲 ${Math.round(adv[lAd.idx])} 檔 ／ 下跌 ${Math.round(dec[lAd.idx])} 檔` : "-";
 
+      const volTag = DATA.volume_proxy ? `（${DATA.volume_proxy} 代理量）` : "";
+
       // Update FTD & Active DD KPI Card
       const ddEl = document.getElementById("kpi-dd-val");
       const ddSubEl = document.getElementById("kpi-dd-sub");
@@ -864,10 +912,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ddEl.className = "kpi-value " + (ddCnt >= 5 ? "neg" : ddCnt >= 3 ? "warn" : "pos");
         const ftdTxt = DATA.ftd_dd.last_ftd_date ? `最近 FTD: ${DATA.ftd_dd.last_ftd_date}` : "近1年無 FTD";
         const rdTxt = DATA.ftd_dd.latest_rally_day > 0 ? ` · 反彈第${DATA.ftd_dd.latest_rally_day}天` : "";
-        ddSubEl.textContent = `${ftdTxt}${rdTxt}`;
+        const proxyTxt = DATA.volume_proxy ? ` · 量能代理 ${DATA.volume_proxy}` : "";
+        ddSubEl.textContent = `${ftdTxt}${rdTxt}${proxyTxt}`;
       } else {
-        ddEl.textContent = "-";
-        ddSubEl.textContent = "無指數成交量資料";
+        ddEl.textContent = "無法取得";
+        ddEl.className = "kpi-value warn";
+        ddSubEl.textContent = DATA.volume_proxy
+          ? `${DATA.volume_proxy} 成交量缺漏，本次未計算 FTD / DD`
+          : "無指數成交量資料";
       }
 
       // Build 5-color composite background for Panel 1, and pure breadth background for Panel 2
@@ -961,7 +1013,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
           if (ftdX.length > 0) {
             traces.push({
-              x: ftdX, y: ftdY, name: "FTD 確認反彈", type: "scatter", mode: "markers",
+              x: ftdX, y: ftdY, name: "FTD 確認反彈" + volTag, type: "scatter", mode: "markers",
               marker: { symbol: "triangle-up", size: 13, color: "#22c55e", line: { color: "#0f172a", width: 1.2 } },
               text: ftdTxt, hovertemplate: "%{text}<extra></extra>",
               xaxis: "x", yaxis: "y"
@@ -969,7 +1021,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
           if (failX.length > 0) {
             traces.push({
-              x: failX, y: failY, name: "FTD 失敗", type: "scatter", mode: "markers",
+              x: failX, y: failY, name: "FTD 失敗" + volTag, type: "scatter", mode: "markers",
               marker: { symbol: "x", size: 12, color: "#f97316", line: { color: "#0f172a", width: 1 } },
               text: failTxt, hovertemplate: "%{text}<extra></extra>",
               xaxis: "x", yaxis: "y"
@@ -977,7 +1029,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
           if (ddX.length > 0) {
             traces.push({
-              x: ddX, y: ddY, name: "DD 出貨日", type: "scatter", mode: "markers",
+              x: ddX, y: ddY, name: "DD 出貨日" + volTag, type: "scatter", mode: "markers",
               marker: { symbol: "triangle-down", size: 9, color: "#ef4444", line: { color: "#0f172a", width: 1 } },
               text: ddTxt, hovertemplate: "%{text}<extra></extra>",
               xaxis: "x", yaxis: "y"
@@ -985,7 +1037,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
           if (ddDangerX.length > 0) {
             traces.push({
-              x: ddDangerX, y: ddDangerY, name: "危險 DD (5+)", type: "scatter", mode: "markers+text",
+              x: ddDangerX, y: ddDangerY, name: "危險 DD (5+)" + volTag, type: "scatter", mode: "markers+text",
               marker: { symbol: "diamond", size: 12, color: "#e879f9", line: { color: "#ffffff", width: 1.2 } },
               text: ddDangerLabel, textposition: "top center",
               textfont: { color: "#f0abfc", size: 11 },
@@ -1039,7 +1091,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return "#22c55e";
         });
         traces.push({
-          x: dates, y: ddSeries, name: "25日活躍DD",
+          x: dates, y: ddSeries, name: "25日活躍DD" + volTag,
           type: "bar", marker: { color: ddBarColors },
           hovertemplate: `25日活躍 DD: %{y:.0f} 天<extra></extra>`,
           xaxis: "x", yaxis: "y5"

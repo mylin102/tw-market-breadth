@@ -21,6 +21,10 @@ MARKET_SUFFIX_MAP = {
 }
 
 
+# 成分股少的指數需要較低的門檻，否則整段資料會被當成稀疏日期濾掉
+MARKET_MIN_ACTIVE = {"SOX": 28}  # 與 SOX 的發布門檻一致
+
+
 def resolve_breadth_db_path(primary_db_path, market):
     """
     2026-12-20 Gemini CLI: Locate the SQLite database that actually contains
@@ -66,7 +70,7 @@ def calculate_market_breadth(
     market,
     high_low_window=60,
     ma_window=200,
-    min_active_stocks=30,
+    min_active_stocks=None,
 ):
     """
     2026-12-20 Gemini CLI: Compute daily market breadth metrics from `stock_history`.
@@ -84,6 +88,8 @@ def calculate_market_breadth(
     """
     if not market:
         raise ValueError("market parameter is required for breadth calculation.")
+    if min_active_stocks is None:
+        min_active_stocks = MARKET_MIN_ACTIVE.get(market, 30)
 
     resolved_db = resolve_breadth_db_path(db_path, market)
     if not os.path.exists(resolved_db):

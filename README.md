@@ -44,3 +44,12 @@
 ```bash
 taskpolicy -c background python3 update_and_build.py
 ```
+
+## 費城半導體 (SOX)
+
+- 成分股清單：`us_sox_tickers.csv`，30 檔。
+  依 Nasdaq SOX 成分表（資料日 2026-11-02，<https://www.nasdaq.com/docs/global-indexes/SOX>），
+  年度調整自 2026-09-21 生效。2026-12-31 以 SOXQ 持股前 25 名（12-29）交叉比對一致。
+  指數每年 9 月重組成分、每季調整權重，公司行動也可能造成臨時異動，清單需手動更新。
+- `^SOX` 沒有成交量，出貨日與 FTD 以 SOXQ ETF 成交量代理；代理量能缺漏時顯示「無法取得」，不計算。
+- 歷史廣度以目前成分股回算，含倖存者偏差。

@@ -29,14 +29,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Fetch S&P 500 & NASDAQ 100 data and build breadth dashboards
-        run: python update_and_build.py --markets SP500 NASDAQ
+      - name: Fetch S&P 500, NASDAQ 100 & SOX data and build breadth dashboards
+        run: python update_and_build.py --markets SP500 NASDAQ SOX
 
       - name: Commit updated US breadth dashboards
+        # 某個市場建置失敗時，仍提交其他成功的頁面（job 仍標記為失敗）
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/sp500.html docs/nasdaq.html
+          git add docs/sp500.html docs/nasdaq.html docs/sox.html
           if git diff --staged --quiet; then
             echo "No changes to US breadth dashboards"
           else

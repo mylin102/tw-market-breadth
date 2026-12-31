@@ -48,6 +48,15 @@ MARKET_BUILD_CONFIG = {
         "out": os.path.join("docs", "nasdaq.html"),
         "min_stocks": 80,
     },
+    # 費城半導體：30 檔成分股，清單來源見 README
+    "SOX": {
+        "csv": "us_sox_tickers.csv",
+        "col": "Ticker",
+        "suffix": "",
+        "digits_only": False,
+        "out": os.path.join("docs", "sox.html"),
+        "min_stocks": 28,
+    },
 }
 
 
@@ -351,8 +360,16 @@ def main():
     args = parser.parse_args()
 
     repo_root = os.path.dirname(os.path.abspath(__file__))
+    # 單一市場失敗不影響其他市場；失敗市場的舊頁面保留（原子寫入），最後以非零碼結束
+    failed = []
     for market in args.markets:
-        build_single_market(repo_root, market)
+        try:
+            build_single_market(repo_root, market)
+        except Exception as e:
+            print(f"Error: [{market}] build failed: {e}", flush=True)
+            failed.append(market)
+    if failed:
+        sys.exit(f"Build failed for: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
